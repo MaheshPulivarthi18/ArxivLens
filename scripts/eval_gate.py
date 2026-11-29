@@ -250,16 +250,21 @@ def print_table(checks: List[Dict[str, Any]], answers: Optional[Dict[str, Any]],
     print("=" * 78)
 
 
-def run_search(api_url: str, timeout_s: float) -> Dict[str, Any]:
+def run_search(api_url: str, timeout_s: float, profile: Optional[str] = None) -> Dict[str, Any]:
     """Report-only /v1/search timing (B-QUAL). Never raises: a failure counts every call as an error."""
     from scripts import evaluate_search as es
     queries: List[str] = []
+    note: Optional[str] = None
+    total = 0
     try:
-        queries = [c["query"] for c in er.load_cases()]
-        return es.measure(queries, es.make_http_search(api_url, timeout_s))
+        all_queries = [c["query"] for c in er.load_cases()]
+        total = len(all_queries)
+        queries, note = es.sample(all_queries, profile)
+        block = es.measure(queries, es.make_http_search(api_url, timeout_s))
     except Exception as e:
         print(f"search latency could not be measured: {type(e).__name__}: {e}", file=sys.stderr)
-        return es.failed(len(queries))
+        block = es.failed(len(queries))
+    return {**block, "search_total": total, "search_sample": note}
 
 
 def could_not_run_hint(e: BaseException) -> Optional[str]:
@@ -328,7 +333,7 @@ def main(argv=None) -> int:
         return 2
 
     if not (args.skip_answers or args.skip_search):
-        results["search"] = run_search(args.api_url, args.timeout)
+        results["search"] = run_search(args.api_url, args.timeout, results["hardware"]["profile"])
 
     rate, synthesized = synthesized_answer_rate(results["answers"])
     results["llm"] = {**llm, "synthesized_answer_rate": rate}

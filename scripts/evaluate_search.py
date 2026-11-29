@@ -18,6 +18,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from scripts.evaluate_answers import percentile
 
 SEARCH_TARGET_MS = 1500  # Product PRD §8; printed only (ADR-0012 Proposed)
+# On the cpu-only profile (~10 s per reranked call) only the first CPU_SAMPLE queries are timed, so eval.yml stays
+# inside its step timeout. The number is report-only, so a fixed deterministic sample is enough there.
+CPU_SAMPLE = 20
 SEARCH_KEYS = ("search_p50_ms", "search_p95_ms", "search_count", "search_error_count")
 SearchFn = Callable[[str], Tuple[bool, float]]
 
@@ -56,6 +59,13 @@ def measure(queries: List[str], search: SearchFn) -> Dict[str, Any]:
             "search_count": len(queries), "search_error_count": errors}
 
 
+def sample(queries: List[str], profile: Optional[str]) -> Tuple[List[str], Optional[str]]:
+    """The queries to time and the sample note: the first CPU_SAMPLE on cpu-only, all of them otherwise."""
+    if profile == "cpu-only" and len(queries) > CPU_SAMPLE:
+        return queries[:CPU_SAMPLE], "cpu-only sample"
+    return queries, None
+
+
 def failed(count: int) -> Dict[str, Any]:
     """The block when measuring itself raised: every call counts as an error."""
     return {"search_p50_ms": None, "search_p95_ms": None, "search_count": count, "search_error_count": count}
@@ -66,4 +76,6 @@ def summary_line(m: Dict[str, Any], profile: Optional[str]) -> str:
         return "n/a" if v is None else f"{v:.0f}"
     return (f"/v1/search p50/p95 (ms): {fmt(m['search_p50_ms'])} / {fmt(m['search_p95_ms'])} "
             f"(report-only, ADR-0012 Proposed; target {SEARCH_TARGET_MS}) "
-            f"errors={m['search_error_count']}/{m['search_count']} profile={profile or 'unknown'}")
+            f"n={m['search_count']}/{m.get('search_total', m['search_count'])}"
+            + (f" ({m['search_sample']})" if m.get("search_sample") else "")
+            + f" errors={m['search_error_count']}/{m['search_count']} profile={profile or 'unknown'}")

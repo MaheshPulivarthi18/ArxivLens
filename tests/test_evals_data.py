@@ -1752,10 +1752,14 @@ def test_search_measure_warmup_excluded_and_keys():
 
 
 def test_search_line_printed():
-    line = evaluate_search.summary_line({"search_p50_ms": 412.3, "search_p95_ms": 980.0, "search_count": 78,
-                                         "search_error_count": 1}, eval_gate.CPU_PROFILE)
+    line = evaluate_search.summary_line({"search_p50_ms": 412.3, "search_p95_ms": 980.0, "search_count": 20,
+                                         "search_error_count": 1, "search_total": 78,
+                                         "search_sample": "cpu-only sample"}, eval_gate.CPU_PROFILE)
     assert line == ("/v1/search p50/p95 (ms): 412 / 980 (report-only, ADR-0012 Proposed; target 1500) "
-                    "errors=1/78 profile=cpu-only")
+                    "n=20/78 (cpu-only sample) errors=1/20 profile=cpu-only")
+    full = evaluate_search.summary_line({"search_p50_ms": None, "search_p95_ms": None, "search_count": 78,
+                                         "search_error_count": 78, "search_total": 78, "search_sample": None}, "gpu")
+    assert full.endswith("target 1500) n=78/78 errors=78/78 profile=gpu") and "n/a / n/a" in full
 
 
 def test_search_latency_is_report_only():
@@ -1771,16 +1775,39 @@ def test_search_latency_is_report_only():
     assert not any(k.startswith("search") for k in eval_gate.LATENCY_GATES)
 
 
-@pytest.mark.parametrize("search", ["slow-and-failing", "raises"])
-def test_search_errors_never_exit_2(monkeypatch, tmp_path, capsys, search):
-    """AC2: with every gated check passing, a slow, failing or crashing search still exits 0, like --skip-search."""
-    monkeypatch.setattr(eval_gate, "embedder_device", lambda url: "mps")
+def _passing_gate(monkeypatch, device):
+    """Stubs for eval_gate.main where every gated check passes (answer set answered, refusal set refused)."""
+    monkeypatch.setattr(eval_gate, "embedder_device", lambda url: device)
     monkeypatch.setattr(eval_gate, "llm_info", lambda: {"model": None, "host": None, "ollama_version": None,
                                                         "digest_short": None, "source": "env"})
     monkeypatch.setattr(eval_gate.er, "run_retrieval_evaluation", lambda **k: _results()["retrieval"])
     refusal_qs = {c["question"] for c in evaluate_answers.load_cases(os.path.join(eval_gate.EVALS_DIR, "refusal.jsonl"))}
     monkeypatch.setattr(evaluate_answers, "make_http_ask", lambda url, t, max_citations=5, quick=False: lambda q: (
         copy.deepcopy(A_REFUSAL if q in refusal_qs else ANSWERED), 10.0))
+
+
+@pytest.mark.parametrize("device,timed", [("cpu", 20), ("mps", 78), ("cuda", 78)])
+def test_search_samples_first_20_on_cpu_only_and_stays_report_only(monkeypatch, tmp_path, capsys, device, timed):
+    """cpu-only times the first 20 queries (+ warm-up); GPU profiles time all 78. Exit code unchanged either way."""
+    _passing_gate(monkeypatch, device)
+    calls = []
+    monkeypatch.setattr(evaluate_search, "make_http_search", lambda url, t: lambda q: (calls.append(q) or False, 9000.0))
+    queries = [c["query"] for c in evaluate_retrieval.load_cases()]
+    skipped = eval_gate.main(["--results-dir", str(tmp_path / "skip"), "--skip-search"])
+    assert eval_gate.main(["--results-dir", str(tmp_path / "with")]) == skipped == 0
+    assert calls == [queries[0]] + queries[:timed]  # uncounted warm-up, then a fixed prefix
+    (f,) = list((tmp_path / "with").iterdir())
+    block = json.loads(f.read_text())["search"]
+    note = "cpu-only sample" if device == "cpu" else None
+    assert block == {"search_p50_ms": None, "search_p95_ms": None, "search_count": timed, "search_error_count": timed,
+                     "search_total": 78, "search_sample": note}
+    assert f"n={timed}/78{' (cpu-only sample)' if note else ''} errors={timed}/{timed}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("search", ["slow-and-failing", "raises"])
+def test_search_errors_never_exit_2(monkeypatch, tmp_path, capsys, search):
+    """AC2: with every gated check passing, a slow, failing or crashing search still exits 0, like --skip-search."""
+    _passing_gate(monkeypatch, "mps")
 
     def make(url, t):
         if search == "raises":
