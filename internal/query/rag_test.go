@@ -154,8 +154,18 @@ func TestFilterRelevantHits(t *testing.T) {
 	}{
 		{"below relevance cutoff dropped", []SearchHit{ragHit(1, "Method", 0.44)}, []int64{}},
 		{"at relevance cutoff kept", []SearchHit{ragHit(1, "Method", 0.45)}, []int64{1}},
-		// Current behaviour: 0 means "no rerank score" and bypasses the relevance cutoff.
-		{"zero rerank score bypasses relevance cutoff", []SearchHit{ragHit(1, "Method", 0)}, []int64{1}},
+		// B-ASK (ADR-0011): no score (0) or a negative one never passes the 0.45 bar.
+		{"zero rerank score dropped by relevance cutoff", []SearchHit{ragHit(1, "Method", 0)}, []int64{}},
+		{"negative rerank score dropped", []SearchHit{ragHit(1, "Method", -0.1)}, []int64{}},
+		{"only scored hit at cutoff kept, zero-score hits dropped", []SearchHit{ragHit(1, "Intro", 0), ragHit(2, "Method", 0.45),
+			ragHit(3, "Results", 0)}, []int64{2}},
+		// B-ASK: "Appendices" is auxiliary like "Appendix A"; "Appending" and "Appendice" are not.
+		{"appendices dropped", []SearchHit{ragHit(1, "Appendices", 0.6)}, []int64{}},
+		{"appendices uppercase with range dropped", []SearchHit{ragHit(1, "APPENDICES A–C", 0.6)}, []int64{}},
+		{"online appendices dropped", []SearchHit{ragHit(1, "Online Appendices", 0.6)}, []int64{}},
+		{"appendices at aux cutoff kept", []SearchHit{ragHit(1, "Appendices", 0.70)}, []int64{1}},
+		{"appending is not an appendix", []SearchHit{ragHit(1, "Appending results", 0.6)}, []int64{1}},
+		{"appendice is not appendices", []SearchHit{ragHit(1, "Appendice", 0.6)}, []int64{1}},
 		{"appendix below aux cutoff dropped", []SearchHit{ragHit(1, "Appendix A", 0.69)}, []int64{}},
 		{"appendix at aux cutoff kept", []SearchHit{ragHit(1, "Appendix A", 0.70)}, []int64{1}},
 		{"supplementary case-insensitive dropped", []SearchHit{ragHit(1, "SUPPLEMENTARY Material", 0.6)}, []int64{}},
@@ -650,7 +660,8 @@ func batchHits() []SearchHit {
 }
 
 // AI-4 AC1: when reranking falls back during Ask, the fallback log line carries the TraceID
-// returned to the caller (trace_id_source=ctx), and Ask still answers from the RRF order.
+// returned to the caller (trace_id_source=ctx), and the evidence keeps the RRF order (since B-ASK, ADR-0011, Ask
+// refuses with relevance_unavailable instead of answering; TestAskRelevanceUnavailable covers the refusal).
 func TestAskRerankFallbackLogsResponseTraceID(t *testing.T) {
 	buf := captureLog(t)
 	rr := &fakeReranker{err: errors.New("reranker down")}
@@ -1298,7 +1309,7 @@ func TestCitationQuote(t *testing.T) {
 	if checkCitationInvariants(t, quoted); len(quoted.Citations) != 3 || quoted.Citations[0].Quote != "The Method section shows that the proposed method improves accuracy on every benchmark." {
 		t.Errorf("(a) extractive citations %+v", quoted.Citations)
 	}
-	spread := []SearchHit{{ChunkID: 1, ArxivID: "2401.00001", Content: "Paper — Method\n\nWe show that the proposed\nmethod  improves [12] accuracy [3, 4] on every benchmark."}}
+	spread := []SearchHit{{ChunkID: 1, ArxivID: "2401.00001", RerankScore: 0.9, Content: "Paper — Method\n\nWe show that the proposed\nmethod  improves [12] accuracy [3, 4] on every benchmark."}}
 	inline, _ := newRAG(spread, nil).Ask(ctx, "q", nil, 3) // (a) the quote has no inline reference and is still in the chunk
 	if len(inline.Citations) != 1 || inline.Citations[0].Quote != "We show that the proposed method improves accuracy on every benchmark." {
 		t.Errorf("(a) inline reference citations %+v", inline.Citations)
@@ -1320,7 +1331,7 @@ func TestCitationQuote(t *testing.T) {
 			nil, AnswerSynthesized, []cq{{S, "the proposed method\n  improves   accuracy"}}},
 		{"(c) fabricated quote drops the only claim", reply(`{"text": "It raises accuracy.", "citations": [1], "quote": "accuracy doubles"}`), nil, AnswerQuoted, nil},
 		{"(c) case-changed quote drops the only claim (ADR-0014)", reply(`{"text": "It raises accuracy.", "citations": [1], "quote": "THE PROPOSED METHOD improves accuracy"}`), nil, AnswerQuoted, nil},
-		{"(d) quote differing only in case is unsupported", reply(fmt.Sprintf(cites12, "THE PROPOSED METHOD IMPROVES ACCURACY")), []SearchHit{{ChunkID: 1, Content: strings.ToUpper(hitContent("Method"))}, ragHit(2, "Results", 0.8)}, AnswerSynthesized, []cq{{S, "THE PROPOSED METHOD IMPROVES ACCURACY"}}},
+		{"(d) quote differing only in case is unsupported", reply(fmt.Sprintf(cites12, "THE PROPOSED METHOD IMPROVES ACCURACY")), []SearchHit{{ChunkID: 1, RerankScore: 0.9, Content: strings.ToUpper(hitContent("Method"))}, ragHit(2, "Results", 0.8)}, AnswerSynthesized, []cq{{S, "THE PROPOSED METHOD IMPROVES ACCURACY"}}},
 		{"(b) quote across newline, double space and inline refs in the chunk kept", reply(`{"text": "It raises accuracy.", "citations": [1], "quote": "the proposed method improves accuracy on every"}`), spread, AnswerSynthesized, []cq{{S, "the proposed method improves accuracy on every"}}},
 		{"(c) fabricated quote drops that claim only", reply(`{"text": "It raises accuracy.", "citations": [1]}`,
 			`{"text": "It doubles.", "citations": [2], "quote": "accuracy doubles"}`), nil, AnswerSynthesized, []cq{{S, ""}}},
@@ -1473,5 +1484,130 @@ func TestAskClaims(t *testing.T) {
 	}
 	if early := refusals["early"]; early.Citations == nil || len(early.Citations) != 0 || hasKey(early, "refusal_reason") {
 		t.Errorf("early refusal %+v", early)
+	}
+}
+
+// --- B-ASK (ADR-0011): refuse with evidence when the relevance check is unavailable ---
+
+// countingEmbedder is both the verifier and the extractor, and counts each call.
+type countingEmbedder struct{ verifyCalls, rerankCalls int }
+
+func (c *countingEmbedder) VerifyClaims(_ context.Context, pairs []VerifyPair) ([]float64, error) {
+	c.verifyCalls++
+	out := make([]float64, len(pairs))
+	for i := range out {
+		out[i] = 0.9
+	}
+	return out, nil
+}
+
+func (c *countingEmbedder) Rerank(_ context.Context, _ string, passages []string) ([]float32, error) {
+	c.rerankCalls++
+	out := make([]float32, len(passages))
+	for i := range out {
+		out[i] = 0.9
+	}
+	return out, nil
+}
+
+// poolHit is a hit of paper at pool (RRF) rank with the given rerank score.
+func poolHit(id int64, paper string, rank int, rerank float64) SearchHit {
+	return SearchHit{ChunkID: id, ArxivID: paper, Title: "Paper", SectionTitle: "Method", Content: hitContent("Method"),
+		RerankScore: rerank, poolRank: rank}
+}
+
+func chunkIDs(cs []Citation) []int64 {
+	out := []int64{}
+	for _, c := range cs {
+		out = append(out, c.ChunkID)
+	}
+	return out
+}
+
+// AC1 (full path) and AC2 (quick path): every hit has RerankScore 0 (the ADR-0010 fallback), so Ask refuses with
+// relevance_unavailable, the ADR-0011 text and the top passages in pool order, unverified, with no verifier,
+// extractor or LLM call. Six hits of six papers, returned out of pool order; maxCitations 5 cuts the sixth. An
+// "Appendices" hit is kept: the aux-section rule needs a score, and nothing was scored.
+func TestAskRelevanceUnavailable(t *testing.T) {
+	for _, quick := range []bool{false, true} {
+		t.Run(fmt.Sprintf("quick=%v", quick), func(t *testing.T) {
+			buf := captureLog(t)
+			hits := []SearchHit{poolHit(3, "P3", 3, 0), poolHit(1, "P1", 1, 0), poolHit(6, "P6", 6, 0),
+				poolHit(2, "P2", 2, 0), poolHit(5, "P5", 5, 0), poolHit(4, "P4", 4, 0)}
+			hits[0].SectionTitle = "Appendices"
+			emb := &countingEmbedder{}
+			fake := llmtest.New(llmtest.Reply(`{"claims": [{"text": "It raises accuracy.", "citations": [1]}]}`))
+			r := (&RAGService{searchEngine: &fakeSearcher{hits: hits}, verifier: emb, extractor: emb}).WithLLM(fake)
+			resp, err := r.AskWith(context.Background(), "secret question", nil, 5, AskOptions{Quick: quick})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.RefusalReason != "relevance_unavailable" || reasonRelevanceUnavailable != "relevance_unavailable" ||
+				resp.Answer != "The relevance check is unavailable right now, so no answer is shown. The passages found are listed below, unchecked." ||
+				resp.TraceID == "" {
+				t.Errorf("reason=%q answer=%q trace=%q, want the ADR-0011 refusal", resp.RefusalReason, resp.Answer, resp.TraceID)
+			}
+			if resp.Citations == nil || !reflect.DeepEqual(chunkIDs(resp.Citations), []int64{1, 2, 3, 4, 5}) ||
+				!reflect.DeepEqual(markers(resp.Citations), []int{1, 2, 3, 4, 5}) {
+				t.Errorf("evidence chunks %v markers %v, want [1 2 3 4 5] in pool order, capped at 5",
+					chunkIDs(resp.Citations), markers(resp.Citations))
+			}
+			for i, c := range resp.Citations {
+				if c.Status != StatusUnverified || c.Supported || c.Score != 0 || c.Quote != "" {
+					t.Errorf("evidence %d = %+v, want unverified, unsupported, score 0, no quote", i, c)
+				}
+			}
+			if resp.Claims != nil || resp.AnswerKind != "" || resp.PromptVersion != "" || resp.SynthesisAvailable {
+				t.Errorf("claims=%v kind=%q prompt=%q synthesis_available=%v, want none on a refusal",
+					resp.Claims, resp.AnswerKind, resp.PromptVersion, resp.SynthesisAvailable)
+			}
+			if emb.verifyCalls != 0 || emb.rerankCalls != 0 || len(fake.Requests()) != 0 {
+				t.Errorf("VerifyClaims=%d Rerank=%d LLM=%d calls, want 0 each", emb.verifyCalls, emb.rerankCalls, len(fake.Requests()))
+			}
+			checkCitationInvariants(t, resp)
+			checkRefusalLog(t, buf, resp.TraceID, "reason=relevance_unavailable citations=0 checked=0 unverified=0 evidence=5")
+		})
+	}
+}
+
+// AC3: the evidence gets the ADR-0016 paper cap. Six zero-score hits from paper A (4) and B (2), A first in the
+// pool: without diversify the evidence would be A1 A2 A3 A4 B5; with it the first window holds at most 2 per paper.
+func TestAskRelevanceUnavailablePaperCap(t *testing.T) {
+	captureLog(t)
+	hits := []SearchHit{poolHit(1, "A", 1, 0), poolHit(2, "A", 2, 0), poolHit(3, "A", 3, 0), poolHit(4, "A", 4, 0),
+		poolHit(5, "B", 5, 0), poolHit(6, "B", 6, 0)}
+	resp, err := newRAG(hits, simVerifier(constSim(1))).Ask(context.Background(), "q", nil, 5)
+	if err != nil || resp.RefusalReason != reasonRelevanceUnavailable {
+		t.Fatalf("got %+v err %v, want relevance_unavailable", resp, err)
+	}
+	if got := chunkIDs(resp.Citations); !reflect.DeepEqual(got, []int64{1, 2, 5, 6, 3}) {
+		t.Errorf("evidence chunks %v, want [1 2 5 6 3] (A capped at 2 in the first %d, then B)", got, DiversityWindow)
+	}
+}
+
+// AC4: one scored hit (exactly 0.45) among zero-score hits is not an outage: Ask answers and cites only that hit,
+// so one score > 0 suppresses the refusal and the 0-score hits are then dropped by filterRelevantHits.
+func TestAskScoredPoolStillAnswers(t *testing.T) {
+	captureLog(t)
+	hits := []SearchHit{poolHit(1, "A", 1, 0), poolHit(2, "B", 2, 0.45), poolHit(3, "C", 3, 0), poolHit(4, "D", 4, 0)}
+	resp, err := newRAG(hits, simVerifier(constSim(0.9))).Ask(context.Background(), "q", nil, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.RefusalReason != "" || resp.AnswerKind != AnswerQuoted || !reflect.DeepEqual(dedupe(chunkIDs(resp.Citations)), []int64{2}) {
+		t.Errorf("reason=%q kind=%q cited %v, want a quoted answer citing only chunk 2", resp.RefusalReason, resp.AnswerKind, chunkIDs(resp.Citations))
+	}
+	checkCitationInvariants(t, resp)
+}
+
+// AC4 / M1: the trigger is "no score > 0", not ">= 0". A pool of zero and negative scores (a bi-encoder can return
+// <= 0) has no score > 0, so it refuses with relevance_unavailable; with ">= 0" it would fall through to the
+// early "No indexed papers" refusal instead.
+func TestAskRelevanceUnavailableTriggerIsStrictlyPositive(t *testing.T) {
+	captureLog(t)
+	hits := []SearchHit{poolHit(1, "A", 1, 0), poolHit(2, "B", 2, -0.2)}
+	resp, err := newRAG(hits, simVerifier(constSim(0.9))).Ask(context.Background(), "q", nil, 5)
+	if err != nil || resp.RefusalReason != reasonRelevanceUnavailable || !reflect.DeepEqual(chunkIDs(resp.Citations), []int64{1, 2}) {
+		t.Fatalf("got %+v err %v, want relevance_unavailable with both hits as evidence", resp, err)
 	}
 }

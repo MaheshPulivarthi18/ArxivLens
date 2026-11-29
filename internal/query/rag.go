@@ -20,7 +20,6 @@ import (
 )
 
 const (
-	EarlyRefusalThreshold = 0.015 // Minimum RRF score required to attempt answer
 	// SupportThreshold is the minimum NLI P(entailment) of a cited sentence by its passage (max over sentence
 	// windows, /internal/verify) to mark the citation supported. 0.50 = entailment is the most likely reading;
 	// calibrate on the EVAL-7 human judgments before changing it.
@@ -37,6 +36,11 @@ const (
 
 	refusalUnsupported = "I couldn't verify any statement of a draft answer against the retrieved passages, so no answer is shown. The passages found are listed below."
 	refusalUnavailable = "Citation checking is unavailable right now, so no answer is shown. The passages found are listed below."
+
+	// reasonRelevanceUnavailable (ADR-0011): no hit carries a rerank score (the ADR-0010 fallback), so nothing was
+	// checked for relevance and no answer is written. The evidence is the top retrieved passages, unverified.
+	reasonRelevanceUnavailable  = "relevance_unavailable"
+	refusalRelevanceUnavailable = "The relevance check is unavailable right now, so no answer is shown. The passages found are listed below, unchecked."
 )
 
 type Citation struct {
@@ -79,8 +83,8 @@ type AskResponse struct {
 	Answer    string     `json:"answer"`
 	Citations []Citation `json:"citations"`
 	TraceID   string     `json:"trace_id"`
-	// RefusalReason is set only when the answer is withheld (ADR-0003): reasonAllUnsupported or
-	// reasonVerificationUnavailable. Empty, and absent from the JSON, on every other path.
+	// RefusalReason is set only when the answer is withheld (ADR-0003): reasonAllUnsupported,
+	// reasonVerificationUnavailable, reasonInsufficientEvidence or reasonRelevanceUnavailable (ADR-0011). Empty, and absent from the JSON, on every other path.
 	RefusalReason string `json:"refusal_reason,omitempty"`
 	// AnswerKind says how a non-refused answer was written: AnswerQuoted (sentences quoted from the passages) or
 	// AnswerSynthesized (LLM claims, each verified). Empty on refusals.
@@ -196,6 +200,10 @@ func (r *RAGService) AskWith(
 	hits, err := r.searchEngine.HybridSearch(ctx, question, categories, max(RerankPool, maxCitations), true)
 	if err != nil {
 		return nil, fmt.Errorf("retrieval failed: %w", err)
+	}
+	// ADR-0011: the reranker fell back (no hit has a score), so relevance can't be checked. Refuse with evidence.
+	if len(hits) > 0 && !anyRerankScore(hits) {
+		return relevanceUnavailable(ctx, traceID, hits, maxCitations), nil
 	}
 
 	// 2. Relevance decides which hits are candidates, ranking decides their order. The cutoff runs on the whole pool,
@@ -806,15 +814,45 @@ func newCitation(marker int, hit SearchHit, score float64, status string) Citati
 	return c
 }
 
-// filterRelevantHits applies the relevance cutoff (rerank < 0.45 dropped) and the
-// auxiliary-section cutoff (appendix/supplementary/table sections need rerank >= 0.70).
-// A section is auxiliary if its title contains "appendix" or "supplementary" (substring,
-// case-insensitive) or the whole word "table"/"tables" (see isAuxiliarySection).
+// anyRerankScore reports whether any hit carries a rerank score (> 0). None does after the ADR-0010 fallback, which
+// leaves every RerankScore at 0; a healthy cross-encoder's sigmoid is never exactly 0 for a whole pool.
+func anyRerankScore(hits []SearchHit) bool {
+	for _, h := range hits {
+		if h.RerankScore > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// relevanceUnavailable is the ADR-0011 refusal with evidence: no answer, and the top retrieved passages in pool (RRF)
+// order with the ADR-0016 paper cap, cut to maxCitations, each unverified with score 0. Nothing was scored, so the
+// aux-section rule does not apply, and no verifier, extractor or LLM call is made. The log line is counts only.
+func relevanceUnavailable(ctx context.Context, traceID string, hits []SearchHit, maxCitations int) *AskResponse {
+	pool := append([]SearchHit(nil), hits...)
+	sort.SliceStable(pool, func(i, j int) bool { return pool[i].poolRank < pool[j].poolRank })
+	pool = diversify(pool, DiversityWindow, PaperCap)
+	pool = pool[:min(maxCitations, len(pool))]
+	evidence := make([]Citation, len(pool))
+	for i, h := range pool {
+		evidence[i] = newCitation(i+1, h, 0, StatusUnverified) // nothing was checked
+	}
+	id, src := traceIDFrom(ctx)
+	log.Printf("[Query Service] ask refused trace_id=%s trace_id_source=%s reason=%s citations=0 checked=0 unverified=0 evidence=%d",
+		id, src, reasonRelevanceUnavailable, len(evidence))
+	return &AskResponse{Answer: refusalRelevanceUnavailable, Citations: evidence, TraceID: traceID, RefusalReason: reasonRelevanceUnavailable}
+}
+
+// filterRelevantHits applies the relevance cutoff (rerank < 0.45 dropped, including a hit with no score, <= 0) and
+// the auxiliary-section cutoff (appendix/supplementary/table sections need rerank >= 0.70).
+// A section is auxiliary if its title contains "appendix", "appendices" or "supplementary" (substring,
+// case-insensitive) or the whole word "table"/"tables" (see isAuxiliarySection). A pool where no hit has a score
+// never gets here: AskWith refuses with reasonRelevanceUnavailable first (ADR-0011).
 func filterRelevantHits(hits []SearchHit) []SearchHit {
 	var relevantHits []SearchHit
 	for _, h := range hits {
-		// Strict relevance cutoff: must be >= 0.45
-		if h.RerankScore > 0 && h.RerankScore < 0.45 {
+		// Strict relevance cutoff: must be >= 0.45; 0 (no score) or negative never passes.
+		if h.RerankScore < 0.45 {
 			continue
 		}
 		// Penalize incidental supplementary/hardware table mentions unless score is high (>= 0.70)
@@ -831,10 +869,12 @@ func filterRelevantHits(hits []SearchHit) []SearchHit {
 // "Stable" and "Timetable" do not (QA-6 targets table sections, not words containing "table").
 var tableWordRegex = regexp.MustCompile(`(?i)(^|[^\pL])tables?([^\pL]|$)`)
 
-// isAuxiliarySection reports whether a section title names an appendix, supplementary or table section.
+// isAuxiliarySection reports whether a section title names an appendix, supplementary or table section. Both
+// "appendix" and "appendices" match (case-insensitive substring); "appendi" alone would also match "Appending".
 func isAuxiliarySection(title string) bool {
 	lower := strings.ToLower(title)
-	return strings.Contains(lower, "supplementary") || strings.Contains(lower, "appendix") || tableWordRegex.MatchString(title)
+	return strings.Contains(lower, "supplementary") || strings.Contains(lower, "appendix") ||
+		strings.Contains(lower, "appendices") || tableWordRegex.MatchString(title)
 }
 
 var markerRegex = regexp.MustCompile(`\[(\d+)\]`)
