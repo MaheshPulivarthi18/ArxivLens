@@ -1,6 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { arxivYear, bibKey, bibEntry, bibFile, bibFilename, bibEscape } from './bibtex';
-import { supportedCitation, unsupportedCitation, unverifiedCitation } from '../test/fixtures';
+import { arxivYear, bibKey, bibEntry, bibFile, bibFilename, bibEscape, BIB_HEADER, BIB_HEADER_NO_AUTHOR } from './bibtex';
+import { authoredCitation, supportedCitation, unsupportedCitation, unverifiedCitation } from '../test/fixtures';
+
+// A citation without key k, as the API sends it when the value is unknown (omitempty).
+const without = (o, k) => Object.fromEntries(Object.entries(o).filter(([x]) => x !== k));
 
 // B-UI AC4/AC5 (design FE-4 › B-UI addendum §2).
 describe('bibtex', () => {
@@ -46,6 +49,53 @@ describe('bibtex', () => {
     const written = bibFile([...cits, unverifiedCitation], { answerKind: 'synthesized' });
     expect(written.count).toBe(1);
     expect(written.text).not.toMatch(/arxiv240205678|arxiv240309999/);
+  });
+
+  // B-CITE AC4 (ADR-0025): optional `authors` and `published_year`.
+  it('writes author joined with " and " and year from published_year', () => {
+    expect(bibEntry(authoredCitation)).toBe(
+      '@misc{arxiv240101234,\n  title = {Grounded Retrieval for Scientific QA},\n' +
+        '  author = {Ada Lovelace and Alan Turing},\n  eprint = {2401.01234},\n' +
+        '  archivePrefix = {arXiv},\n  year = {2017},\n  url = {https://arxiv.org/abs/2401.01234}\n}',
+    );
+  });
+
+  it('escapes BibTeX specials in author names and braces a name holding the word "and"', () => {
+    const e = bibEntry({ ...authoredCitation, authors: ['Smith & Sons', 'J_Doe', 'Barnes and Noble Lab'] });
+    expect(e).toContain('author = {Smith \\& Sons and J\\_Doe and {Barnes and Noble Lab}}');
+  });
+
+  it('writes no author line when authors is absent, empty, blank or not an array', () => {
+    const noAuthors = without(authoredCitation, 'authors');
+    for (const authors of [undefined, null, [], ['', '  '], 'Ada Lovelace', { 0: 'Ada' }, 3]) {
+      const c = authors === undefined ? noAuthors : { ...authoredCitation, authors };
+      expect(bibEntry(c)).not.toMatch(/\bauthor\s*=/);
+    }
+  });
+
+  it('falls back to the arXiv ID year unless published_year is an integer >= 1991; the API year wins', () => {
+    const noYear = without(authoredCitation, 'published_year');
+    expect(bibEntry(noYear)).toContain('year = {2024}');
+    for (const published_year of [0, 1990, null, '2017', 2017.5, NaN]) {
+      expect(bibEntry({ ...authoredCitation, published_year })).toContain('year = {2024}');
+    }
+    expect(bibEntry({ ...authoredCitation, published_year: 1991 })).toContain('year = {1991}');
+    expect(bibEntry({ ...authoredCitation, arxiv_id: '2401.01234' })).toContain('year = {2017}');
+    expect(bibEntry({ ...authoredCitation, arxiv_id: 'nope', published_year: 0 })).not.toMatch(/year/);
+    expect(bibEntry({ ...authoredCitation, arxiv_id: 'nope' })).toContain('year = {2017}');
+  });
+
+  it('the header says some entries have no author only when one does', () => {
+    const all = bibFile([authoredCitation, { ...unsupportedCitation, authors: ['Grace Hopper'] }]);
+    expect(all.text.startsWith(`${BIB_HEADER}\n\n`)).toBe(true);
+    expect(all.text).not.toMatch(/no author/);
+    const some = bibFile([authoredCitation, unsupportedCitation]);
+    expect(some.text.startsWith(`${BIB_HEADER_NO_AUTHOR}\n\n`)).toBe(true);
+    expect(some.text).toContain('Some entries have no author: ArxivLens had no author data for them');
+    expect(bibFile([supportedCitation]).text.startsWith(BIB_HEADER_NO_AUTHOR)).toBe(true);
+    // A written answer exports supported citations only, so a dropped author-less one doesn't trigger the note.
+    const written = bibFile([authoredCitation, unsupportedCitation], { answerKind: 'synthesized' });
+    expect(written.text.startsWith(`${BIB_HEADER}\n\n`)).toBe(true);
   });
 
   it('filename is arxivlens-YYYYMMDD-HHMMSS.bib in local time', () => {
