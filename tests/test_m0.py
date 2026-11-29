@@ -243,6 +243,7 @@ def _patch_load_models(monkeypatch, api, reranker_load_error=None):
         return model
 
     model.to = to
+    model.half = lambda: model  # like a real model; on MPS/CUDA load_models halves it (ADR-0020)
     monkeypatch.setattr(api.AutoTokenizer, "from_pretrained", load_tokenizer)
     monkeypatch.setattr(api.AutoModelForSequenceClassification, "from_pretrained", lambda *a, **k: model)
     return model
