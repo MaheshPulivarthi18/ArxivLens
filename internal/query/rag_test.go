@@ -676,6 +676,9 @@ func TestAskRerankFallbackLogsResponseTraceID(t *testing.T) {
 	if rr.calls != 1 {
 		t.Fatalf("Rerank called %d times, want 1", rr.calls)
 	}
+	if resp.RefusalReason != "relevance_unavailable" {
+		t.Errorf("RefusalReason = %q, want relevance_unavailable after the rerank fallback (ADR-0011)", resp.RefusalReason)
+	}
 	if !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(resp.TraceID) {
 		t.Fatalf("TraceID = %q, want 32 hex chars", resp.TraceID)
 	}
@@ -1510,10 +1513,11 @@ func (c *countingEmbedder) Rerank(_ context.Context, _ string, passages []string
 	return out, nil
 }
 
-// poolHit is a hit of paper at pool (RRF) rank with the given rerank score.
+// poolHit is a hit of paper at pool (RRF) rank with the given rerank score. RRFScore is non-zero (1/(60+rank), as
+// for a hit ranked first in one arm), so an evidence score taken from it instead of 0 fails the Score == 0 checks.
 func poolHit(id int64, paper string, rank int, rerank float64) SearchHit {
 	return SearchHit{ChunkID: id, ArxivID: paper, Title: "Paper", SectionTitle: "Method", Content: hitContent("Method"),
-		RerankScore: rerank, poolRank: rank}
+		RerankScore: rerank, RRFScore: 1.0 / float64(60+rank), poolRank: rank}
 }
 
 func chunkIDs(cs []Citation) []int64 {
