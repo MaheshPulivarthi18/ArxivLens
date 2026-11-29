@@ -4,7 +4,7 @@ ArxivLens — Embedder Internal HTTP API
 Provides low-latency embedding and cross-encoder reranking over HTTP for the Go Query Service.
 Endpoints:
   POST /internal/embed   {"texts": [...], "is_query": bool} -> {"vectors": [[...]]}
-  POST /internal/rerank  {"query": "...", "passages": [...]} -> {"scores": [...]}
+  POST /internal/rerank  {"query": "...", "passages": [...]} -> {"scores": [...]} (cross-encoder; 503 if not loaded)
   POST /internal/verify  {"pairs": [{"claim": "...", "passage": "..."}]} -> {"scores": [...]} (P(entailment))
   POST /internal/ingest  {"arxiv_id": "...", "version": 1, "pdf_storage_key": "..."}
                          -> {"status", "arxiv_id", "sections", "chunks", "embeddings"} (on-demand chunk + embed of one paper)
@@ -16,7 +16,6 @@ import os
 import threading
 import time
 from typing import List, Optional, Sequence, Tuple
-import numpy as np
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
@@ -168,7 +167,8 @@ def load_models():
         reranker_model.eval()
         logger.info(f"Cross-Encoder Reranker loaded successfully on {embedder.device} ({_dtype_name(reranker_model)})!")
     except Exception as e:
-        logger.error(f"Warning: Failed to load cross-encoder ({e}), falling back to bi-encoder")
+        reranker_tokenizer = reranker_model = None  # no partial load: no cross-encoder means /internal/rerank 503s
+        logger.error(f"Warning: Failed to load cross-encoder ({e}); /internal/rerank will answer 503")
         return
 
     try:
@@ -256,21 +256,17 @@ def embed_texts_endpoint(req: EmbedRequest):
 
 @app.post("/internal/rerank", response_model=RerankResponse)
 def rerank_endpoint(req: RerankRequest):
+    """Cross-encoder scores in input order. No bi-encoder fallback (ADR-0011): without the cross-encoder this is a
+    503, so the query service keeps RRF order with no rerank score (ADR-0010) and /v1/ask refuses with
+    relevance_unavailable instead of applying the 0.45/0.70 cutoffs to dot products."""
     if not req.passages:
         return RerankResponse(scores=[])
-
+    if reranker_model is None or reranker_tokenizer is None:
+        raise HTTPException(status_code=503, detail="Reranker model not ready")
     try:
-        if reranker_model is not None and reranker_tokenizer is not None:
-            scores, stats = score_pairs(reranker_tokenizer, reranker_model, req.query, req.passages)
-            logger.info(f"rerank {_format_stats(stats)}")
-            return RerankResponse(scores=scores)
-        elif embedder is not None:
-            q_vec = embedder.embed_texts([req.query], is_query=True)[0]
-            p_vecs = embedder.embed_texts(req.passages, is_query=False)
-            scores = [float(np.dot(q_vec, pv)) for pv in p_vecs]
-            return RerankResponse(scores=scores)
-        else:
-            raise HTTPException(status_code=503, detail="Reranker models not ready")
+        scores, stats = score_pairs(reranker_tokenizer, reranker_model, req.query, req.passages)
+        logger.info(f"rerank {_format_stats(stats)}")
+        return RerankResponse(scores=scores)
     except Exception as e:
         logger.error(f"Error in rerank endpoint: {e}")
         raise HTTPException(status_code=500, detail=str(e))

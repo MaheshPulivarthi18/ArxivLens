@@ -390,7 +390,7 @@ def test_embed_is_not_serialized_behind_an_in_flight_ingest(ingest, monkeypatch)
 
 class _NoEmbedder:
     def embed_texts(self, texts, is_query):
-        raise AssertionError("bi-encoder fallback must not run when the cross-encoder is loaded")
+        raise AssertionError("the bi-encoder must never score /internal/rerank (ADR-0011)")
 
 
 def test_rerank_cross_encoder_is_not_serialized_behind_an_in_flight_ingest(ingest, monkeypatch):
@@ -414,32 +414,25 @@ def test_rerank_cross_encoder_is_not_serialized_behind_an_in_flight_ingest(inges
     assert calls[0][2:] == ("q", ["a", "b"], True)
 
 
-def test_rerank_bi_encoder_fallback_is_not_serialized_behind_an_in_flight_ingest(ingest, monkeypatch):
-    """Pins that /internal/rerank's bi-encoder fallback (no cross-encoder loaded) does not take _ingest_lock."""
-    import math
+@pytest.mark.parametrize("has_tokenizer,has_model", [(True, False), (False, True), (False, False)])
+def test_rerank_without_cross_encoder_is_503_not_a_bi_encoder_fallback(monkeypatch, has_tokenizer, has_model):
+    """ADR-0011 (sub-decision 2026-11-29): no cross-encoder means 503, never bi-encoder dot products and never a 500 from
+    the except branch, so the query service keeps RRF order with no rerank score and /v1/ask refuses with evidence."""
+    from fastapi import HTTPException
 
-    import numpy as np
-
-    api = ingest.api
-    calls = []
-
-    class FakeModel:
-        def embed_texts(self, texts, is_query):
-            calls.append((list(texts), is_query, api._ingest_lock.locked()))
-            return np.full((len(texts), 768), 0.1, dtype=np.float32)
+    from services.embedder import api
 
     def no_score_pairs(*a, **k):
-        raise AssertionError("cross-encoder must not run when reranker_model is None")
+        raise AssertionError("cross-encoder must not run without a loaded model and tokenizer")
 
-    monkeypatch.setattr(api, "reranker_model", None)
-    monkeypatch.setattr(api, "reranker_tokenizer", object())
-    monkeypatch.setattr(api, "embedder", FakeModel())
+    monkeypatch.setattr(api, "reranker_tokenizer", object() if has_tokenizer else None)
+    monkeypatch.setattr(api, "reranker_model", object() if has_model else None)
+    monkeypatch.setattr(api, "embedder", _NoEmbedder())
     monkeypatch.setattr(api, "score_pairs", no_score_pairs)
-    out, res = _call_during_ingest(ingest, lambda: api.rerank_endpoint(api.RerankRequest(query="q", passages=["a", "b"])))
-    _assert_served_during_ingest(out, res)
-    scores = res["resp"].scores
-    assert len(scores) == 2 and all(isinstance(s, float) and math.isfinite(s) for s in scores), scores
-    assert calls == [(["q"], True, True), (["a", "b"], False, True)]
+    with pytest.raises(HTTPException) as e:
+        api.rerank_endpoint(api.RerankRequest(query="q", passages=["a", "b"]))
+    assert e.value.status_code == 503 and e.value.detail == "Reranker model not ready"
+    assert api.rerank_endpoint(api.RerankRequest(query="q", passages=[])).scores == []
 
 
 def test_verify_is_not_serialized_behind_an_in_flight_ingest(ingest, monkeypatch):
