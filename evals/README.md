@@ -114,7 +114,7 @@ answer, which on a laptop model takes seconds and is shown when ready.
 **`/v1/search` latency is report-only** (B-QUAL; `scripts/evaluate_search.py`). After the answers phase, against the same
 `--api-url`, the gate makes one uncounted warm-up call and then times `POST /v1/search` with `{"query", "limit": 5,
 "rerank": true}` (the production path, ADR-0010) once per `retrieval.jsonl` query. On the `cpu-only` profile (a CI
-runner, ~10 s per reranked call) it times a fixed sample, the first 20 queries, so `eval.yml` stays inside its step
+runner, ~10 s per reranked call) it times a fixed sample of 20, every 4th query (`[::4]`, all five kinds), so `eval.yml` stays inside its step
 timeout; `search_total` and `search_sample` (`"cpu-only sample"` or `null`) record that. `results["search"]` gets
 `search_p50_ms` / `search_p95_ms` (nearest rank, successful calls only; `null` if none succeeded), `search_count` and
 `search_error_count` (transport error, non-2xx or bad JSON; if measuring itself fails, every call counts). The summary

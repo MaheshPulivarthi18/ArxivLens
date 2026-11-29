@@ -1787,15 +1787,21 @@ def _passing_gate(monkeypatch, device):
 
 
 @pytest.mark.parametrize("device,timed", [("cpu", 20), ("mps", 78), ("cuda", 78)])
-def test_search_samples_first_20_on_cpu_only_and_stays_report_only(monkeypatch, tmp_path, capsys, device, timed):
-    """cpu-only times the first 20 queries (+ warm-up); GPU profiles time all 78. Exit code unchanged either way."""
+def test_search_samples_stride_on_cpu_only_and_stays_report_only(monkeypatch, tmp_path, capsys, device, timed):
+    """cpu-only times retrieval.jsonl[::4] (20 queries, every kind, + warm-up); GPU profiles time all 78.
+    Exit code unchanged either way."""
     _passing_gate(monkeypatch, device)
     calls = []
     monkeypatch.setattr(evaluate_search, "make_http_search", lambda url, t: lambda q: (calls.append(q) or False, 9000.0))
-    queries = [c["query"] for c in evaluate_retrieval.load_cases()]
+    cases = evaluate_retrieval.load_cases()
+    queries = [c["query"] for c in cases]
+    expected = queries[::4] if device == "cpu" else queries
+    assert len(expected) == timed
+    if device == "cpu":
+        assert {c["kind"] for c in cases[::4]} == {c["kind"] for c in cases}  # every query kind is in the sample
     skipped = eval_gate.main(["--results-dir", str(tmp_path / "skip"), "--skip-search"])
     assert eval_gate.main(["--results-dir", str(tmp_path / "with")]) == skipped == 0
-    assert calls == [queries[0]] + queries[:timed]  # uncounted warm-up, then a fixed prefix
+    assert calls == [expected[0]] + expected  # uncounted warm-up, then the fixed sample
     (f,) = list((tmp_path / "with").iterdir())
     block = json.loads(f.read_text())["search"]
     note = "cpu-only sample" if device == "cpu" else None

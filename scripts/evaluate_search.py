@@ -18,8 +18,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from scripts.evaluate_answers import percentile
 
 SEARCH_TARGET_MS = 1500  # Product PRD §8; printed only (ADR-0012 Proposed)
-# On the cpu-only profile (~10 s per reranked call) only the first CPU_SAMPLE queries are timed, so eval.yml stays
-# inside its step timeout. The number is report-only, so a fixed deterministic sample is enough there.
+# On the cpu-only profile (~10 s per reranked call) only CPU_SAMPLE queries are timed, so eval.yml stays inside its
+# step timeout: every k-th query (k = ceil(total / CPU_SAMPLE), 78 -> [::4]), deterministic and spread over all the
+# query kinds in file order. The number is report-only, so a fixed sample is enough there.
 CPU_SAMPLE = 20
 SEARCH_KEYS = ("search_p50_ms", "search_p95_ms", "search_count", "search_error_count")
 SearchFn = Callable[[str], Tuple[bool, float]]
@@ -60,9 +61,10 @@ def measure(queries: List[str], search: SearchFn) -> Dict[str, Any]:
 
 
 def sample(queries: List[str], profile: Optional[str]) -> Tuple[List[str], Optional[str]]:
-    """The queries to time and the sample note: the first CPU_SAMPLE on cpu-only, all of them otherwise."""
+    """The queries to time and the sample note: a CPU_SAMPLE-query stride on cpu-only, all of them otherwise."""
     if profile == "cpu-only" and len(queries) > CPU_SAMPLE:
-        return queries[:CPU_SAMPLE], "cpu-only sample"
+        step = -(-len(queries) // CPU_SAMPLE)
+        return queries[::step][:CPU_SAMPLE], "cpu-only sample"
     return queries, None
 
 
