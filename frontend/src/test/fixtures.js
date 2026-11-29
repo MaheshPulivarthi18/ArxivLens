@@ -45,6 +45,14 @@ export const unverifiedCitation = {
   status: 'unverified',
 };
 
+// B-CITE (ADR-0025): optional paper metadata. The year deliberately differs from the ID's (2024) so tests can tell
+// which one won.
+export const authoredCitation = {
+  ...supportedCitation,
+  authors: ['Ada Lovelace', 'Alan Turing'],
+  published_year: 2017,
+};
+
 export const quotedAnswer = {
   answer: 'Hybrid search finds the passages [1] and an entailment check rejects weak ones [2].',
   citations: [supportedCitation, unsupportedCitation],
