@@ -85,7 +85,7 @@ func TestRepoMigrationsOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"000001_init_schema.up.sql", "000002_chunk_embeddings_hnsw.up.sql", "000003_paper_chunk_pages.up.sql",
-		"000004_dlq_replay.up.sql", "000005_crawl_watermarks.up.sql"}
+		"000004_dlq_replay.up.sql", "000005_crawl_watermarks.up.sql", "000006_dlq_replay_parked.up.sql"}
 	if len(got) != len(want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
