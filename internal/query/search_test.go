@@ -424,3 +424,73 @@ func TestHybridSearchRerankDiversifiesTop5(t *testing.T) {
 		t.Fatalf("order = %v, want [1 2 5 6 7]", got)
 	}
 }
+
+// B-CITE (ADR-0025): authors and published_year are omitted when unknown: no key at all, never null, 0 or [].
+func TestSearchHitPaperMetadataJSON(t *testing.T) {
+	cases := []struct {
+		name      string
+		hit       SearchHit
+		want      []string
+		forbidden []string
+	}{
+		{"unknown: both omitted", SearchHit{ChunkID: 1, Version: 1},
+			nil, []string{`"authors"`, `"published_year"`}},
+		{"empty authors omitted", SearchHit{ChunkID: 1, Authors: []string{}},
+			nil, []string{`"authors"`, `"published_year"`}},
+		{"known: both present, author order kept", SearchHit{ChunkID: 1, Authors: []string{"Ada Lovelace", "Alan Turing"}, PublishedYear: 2017},
+			[]string{`"authors":["Ada Lovelace","Alan Turing"]`, `"published_year":2017`}, nil},
+		{"authors without year", SearchHit{ChunkID: 1, Authors: []string{"Ada Lovelace"}},
+			[]string{`"authors":["Ada Lovelace"]`}, []string{`"published_year"`}},
+		{"year without authors", SearchHit{ChunkID: 1, PublishedYear: 1991},
+			[]string{`"published_year":1991`}, []string{`"authors"`}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := json.Marshal(tc.hit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, w := range tc.want {
+				if !bytes.Contains(b, []byte(w)) {
+					t.Errorf("%s missing %s", b, w)
+				}
+			}
+			for _, f := range tc.forbidden {
+				if bytes.Contains(b, []byte(f)) {
+					t.Errorf("%s contains %s", b, f)
+				}
+			}
+		})
+	}
+}
+
+// paperMetadata turns what the scan read into SearchHit values: NULL/empty authors → nil, NULL year or a year before
+// 1991 (the crawler's 0001-01-01 zero time) → 0. Authors pass through in order.
+func TestPaperMetadata(t *testing.T) {
+	cases := []struct {
+		name        string
+		authors     []string
+		year        *int
+		wantAuthors []string
+		wantYear    int
+	}{
+		{"NULL both", nil, nil, nil, 0},
+		{"empty array", []string{}, intPtr(2017), nil, 2017},
+		{"known", []string{"Ada Lovelace", "Alan Turing"}, intPtr(2017), []string{"Ada Lovelace", "Alan Turing"}, 2017},
+		{"zero time year 1", []string{"Ada Lovelace"}, intPtr(1), []string{"Ada Lovelace"}, 0},
+		{"1990 before arXiv", nil, intPtr(1990), nil, 0},
+		{"1991 first arXiv year", nil, intPtr(1991), nil, 1991},
+		{"negative year", nil, intPtr(-44), nil, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotAuthors, gotYear := paperMetadata(tc.authors, tc.year)
+			if gotYear != tc.wantYear {
+				t.Errorf("year = %d, want %d", gotYear, tc.wantYear)
+			}
+			if (gotAuthors == nil) != (tc.wantAuthors == nil) || !reflect.DeepEqual(gotAuthors, tc.wantAuthors) {
+				t.Errorf("authors = %#v, want %#v", gotAuthors, tc.wantAuthors)
+			}
+		})
+	}
+}
