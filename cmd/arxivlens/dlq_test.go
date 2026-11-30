@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"arxivlens/internal/config"
 	"arxivlens/internal/dlq"
@@ -240,10 +241,43 @@ func TestDLQFooterRoundTrip(t *testing.T) {
 }
 
 // cliStore / cliPub: minimal replay dependencies for the CLI wiring (the replay logic is tested in internal/dlq).
+// parked holds parked rows oldest first; count is each event's replays since its last unpark (the unpark counts as 1).
 type cliStore struct {
 	held      string // non-empty: the lock is held by this holder
 	lockCalls int
 	marks     []dlq.Resolution
+	parked    []dlq.ParkedRecord
+	out       map[int]bool // indexes of unparked rows
+	count     map[string]int
+	unparks   []dlq.Resolution
+}
+
+func (s *cliStore) ReplayCount(_ context.Context, _ string, ev string) (int, error) {
+	return s.count[ev], nil
+}
+
+func (s *cliStore) Parked(_ context.Context, _ string, ev string) ([]dlq.ParkedRecord, error) {
+	var rows []dlq.ParkedRecord
+	for i := len(s.parked) - 1; i >= 0; i-- {
+		if !s.out[i] && (ev == "" || s.parked[i].EventID == ev) {
+			rows = append(rows, s.parked[i])
+		}
+	}
+	return rows, nil
+}
+
+func (s *cliStore) MarkUnparked(_ context.Context, r dlq.Resolution) error {
+	rows, _ := s.Parked(context.Background(), "", r.EventID)
+	if len(rows) == 0 {
+		return errors.New("no parked row left")
+	}
+	for i := range s.parked {
+		if s.parked[i].EventID == r.EventID {
+			s.out[i] = true
+		}
+	}
+	s.unparks, s.count[r.EventID] = append(s.unparks, r), 1
+	return nil
 }
 
 func (s *cliStore) TryLock(context.Context, string) (func(), bool, string, error) {
@@ -261,12 +295,23 @@ func (s *cliStore) Resolved(context.Context, string, int32, int64) (map[int64]bo
 }
 func (s *cliStore) MarkResolved(_ context.Context, r dlq.Resolution) error {
 	s.marks = append(s.marks, r)
+	if r.Outcome == dlq.OutcomeParked {
+		s.parked = append(s.parked, dlq.ParkedRecord{Partition: r.Partition, Offset: r.Offset, EventID: r.EventID, Replays: r.Replays})
+	} else if r.Outcome == dlq.OutcomeReplayed {
+		s.count[r.EventID]++
+	}
 	return nil
 }
 
-type cliPub struct{ envs []events.EventEnvelope }
+type cliPub struct {
+	envs []events.EventEnvelope
+	fail bool
+}
 
 func (p *cliPub) Publish(_ context.Context, _ string, e events.EventEnvelope) error {
+	if p.fail {
+		return errors.New("broker down")
+	}
 	p.envs = append(p.envs, e)
 	return nil
 }
@@ -293,14 +338,14 @@ func TestDLQReplayCLI(t *testing.T) {
 		{name: "dry run lists P/O and event_id, takes no lock", args: []string{"replay", "--dry-run", "--error-type", "pdfparseerror"},
 			wantOut: []string{"DRY RUN (no lock taken; may race a concurrent replay)\n", "0/0  would replay -> papers.downloaded  event_id=E1\n",
 				"0/1  would replay -> papers.downloaded  event_id=E2\n", "0/2  unreplayable (would be resolved without publishing)",
-				"replay summary: published=2 unreplayable=1 dry_run=true\n"}, reads: []string{"0:0-3"}},
+				"replay summary: published=2 unreplayable=1 parked=0 dry_run=true\n"}, reads: []string{"0:0-3"}},
 		{name: "--limit 1 publishes one", args: []string{"replay", "--limit", "1"}, lockCalls: 1, publish: 1, reads: []string{"0:0-3"},
 			wantOut: []string{"=== DLQ replay: papers.downloaded.dlq (checkpoints at start: 0=0; high watermarks at start: 0=3) ===\n",
-				"0/0  replayed -> papers.downloaded  event_id=E1\n", "replay summary: published=1 unreplayable=0 dry_run=false\n"}, notOut: []string{"0/1", "DRY RUN"}},
+				"0/0  replayed -> papers.downloaded  event_id=E1\n", "replay summary: published=1 unreplayable=0 parked=0 dry_run=false\n"}, notOut: []string{"0/1", "DRY RUN"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			f, st, pub := newFakeDLQ(map[int32]int{0: 3}), &cliStore{held: tc.held}, &cliPub{}
+			f, st, pub := newFakeDLQ(map[int32]int{0: 3}), &cliStore{held: tc.held, out: map[int]bool{}, count: map[string]int{}}, &cliPub{}
 			replayable(f)
 			out, errOut, err := runDLQReplay(f, nil, st, pub, tc.args...)
 			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr) || !errors.Is(err, dlq.ErrLocked)) {
@@ -331,13 +376,175 @@ func TestDLQReplayNeedsPostgres(t *testing.T) {
 	saved := cfg
 	t.Cleanup(func() { cfg = saved })
 	cfg = &config.Config{PostgresURL: "postgres://u:p@127.0.0.1:1/x?sslmode=disable&connect_timeout=2", KafkaBrokers: []string{"127.0.0.1:1"}}
-	cmd := newRootCmd(newDLQCmd())
-	var out, errOut bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetErr(&errOut)
-	cmd.SetArgs([]string{"dlq", "replay", "--topic", "t.dlq"})
-	err := cmd.Execute()
-	if err == nil || !strings.Contains(err.Error(), "run 'arxivlens migrate'") || out.Len() != 0 {
-		t.Fatalf("err = %v, stdout %q: want a Postgres error naming 'arxivlens migrate' and no output", err, out.String())
+	for _, args := range [][]string{{"replay"}, {"parked"}, {"unpark", "--event-id", "E"}} { // each names its own command
+		cmd := newRootCmd(newDLQCmd())
+		var out, errOut bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&errOut)
+		cmd.SetArgs(append([]string{"dlq"}, append(args, "--topic", "t.dlq")...))
+		err := cmd.Execute()
+		if err == nil || !strings.HasPrefix(err.Error(), "dlq "+args[0]+": needs a migrated PostgreSQL") || !strings.Contains(err.Error(), "run 'arxivlens migrate'") || out.Len() != 0 {
+			t.Fatalf("dlq %s: err = %v, stdout %q: want a Postgres error naming the command and 'arxivlens migrate', no output", args[0], err, out.String())
+		}
 	}
+}
+
+// parkDLQ: one full-envelope DLQ record per id on partition 0 (repeat an id for copies of one failing event), and an empty store.
+func parkDLQ(ids ...string) (*fakeDLQ, *cliStore) {
+	f := newFakeDLQ(map[int32]int{0: len(ids)})
+	for i, id := range ids {
+		f.log[0][i].Payload = &events.DLQPayload{OriginalTopic: "papers.downloaded", OriginalKey: "2401.00001", ErrorType: "PdfParseError",
+			OriginalValue: map[string]interface{}{"event_id": id, "event_type": "papers.downloaded", "paper_id": "2401.00001"}}
+	}
+	return f, &cliStore{out: map[int]bool{}, count: map[string]int{}}
+}
+
+// AC6: dlq parked prints one line per event (its newest copy) from Postgres only, or the empty-topic message.
+func TestDLQParkedCLI(t *testing.T) {
+	f, st := parkDLQ()
+	at := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	st.parked = []dlq.ParkedRecord{
+		{Partition: 0, Offset: 3, EventID: "E1", PaperID: "2401.00001", ErrorType: "PdfParseError", Replays: 3, ParkedAt: at},
+		{Partition: 1, Offset: 4, EventID: "E2", PaperID: "2401.00002", ErrorType: "Timeout", Replays: 3, ParkedAt: at.Add(time.Minute)},
+		{Partition: 0, Offset: 9, EventID: "E1", PaperID: "2401.00001", ErrorType: "PdfParseError", Replays: 4, ParkedAt: at.Add(2 * time.Minute)},
+	}
+	out, _, err := runDLQReplay(f, nil, st, &cliPub{}, "parked")
+	want := "0/9  E1  2401.00001  PdfParseError  replays=4  2026-11-30T10:02:00Z\n1/4  E2  2401.00002  Timeout  replays=3  2026-11-30T10:01:00Z\n2 parked\n"
+	if err != nil || out != want || len(f.reads) != 0 || f.wmCalls != 0 || st.lockCalls != 0 {
+		t.Errorf("err %v, %d reads, %d Watermarks, %d locks, stdout:\n%s\nwant:\n%s(no Kafka read, no lock)", err, len(f.reads), f.wmCalls, st.lockCalls, out, want)
+	}
+	f, st = parkDLQ()
+	if out, _, err := runDLQReplay(f, nil, st, &cliPub{}, "parked", "--topic", "t.dlq"); err != nil || out != "No parked records in t.dlq\n" {
+		t.Errorf("empty: err %v, stdout %q; want exactly %q", err, out, "No parked records in t.dlq\n")
+	}
+}
+
+// AC6 + C1 (M7, M8, M10, M11): dlq unpark publishes the event's newest parked copy once, only under the lock, writes only
+// after the ack, and never publishes a copy that decodes to another event_id.
+func TestDLQUnparkCLI(t *testing.T) {
+	const T = "papers.downloaded.dlq"
+	cases := []struct {
+		name               string
+		setup              func(f *fakeDLQ, st *cliStore, pub *cliPub)
+		runs               [][]string
+		wantErr            string // exact text of the last run's error ("" = success)
+		wantOut            string // exact stdout of the last run
+		publish, lockCalls int
+		unparks            int
+		reads              []string
+	}{
+		{name: "publishes newest copy once + log row", runs: [][]string{{"unpark", "--event-id", "E1"}},
+			wantOut: "0/2  UNPARKED E1 -> papers.downloaded\n", publish: 1, lockCalls: 1, unparks: 1, reads: []string{"0:2-3"}},
+		{name: "second unpark exits 1", runs: [][]string{{"unpark", "--event-id", "E1"}, {"unpark", "--event-id", "E1"}},
+			wantErr: "no parked record for event_id E1 in " + T, publish: 1, lockCalls: 2, unparks: 1, reads: []string{"0:2-3"}},
+		{name: "unknown event_id exact message", runs: [][]string{{"unpark", "--topic", "t.dlq", "--event-id", "NOPE"}},
+			wantErr: "no parked record for event_id NOPE in t.dlq", lockCalls: 1},
+		{name: "lock held", setup: func(_ *fakeDLQ, st *cliStore, _ *cliPub) { st.held = "pid 7 on 10.0.0.1, since 2026-11-30T00:00:00Z" },
+			runs:      [][]string{{"unpark", "--event-id", "E1"}},
+			wantErr:   "another 'dlq replay' holds the lock for " + T + " (pid 7 on 10.0.0.1, since 2026-11-30T00:00:00Z); wait for it to finish, or see README \"DLQ replay\" for a hung holder",
+			lockCalls: 1},
+		{name: "publish fails → still parked, no log row, exit 1", setup: func(_ *fakeDLQ, _ *cliStore, pub *cliPub) { pub.fail = true },
+			runs: [][]string{{"unpark", "--event-id", "E1"}}, wantErr: "dlq: publish 0/2 to papers.downloaded (still parked): broker down",
+			lockCalls: 1, reads: []string{"0:2-3"}},
+		{name: "parked copy decodes to another event_id", setup: func(f *fakeDLQ, _ *cliStore, _ *cliPub) { f.log[0][2].Payload.OriginalValue["event_id"] = "OTHER" },
+			runs:    [][]string{{"unpark", "--event-id", "E1"}},
+			wantErr: `dlq: parked copy 0/2 decodes to event_id "OTHER", not E1; nothing published`, lockCalls: 1, reads: []string{"0:2-3"}},
+		{name: "dry run takes no lock and writes nothing", runs: [][]string{{"unpark", "--event-id", "E1", "--dry-run"}},
+			wantOut: "DRY RUN (no lock taken; may race a concurrent replay)\n0/2  would unpark E1 -> papers.downloaded\n", reads: []string{"0:2-3"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, st := parkDLQ("E1", "E1", "E1")
+			st.parked = []dlq.ParkedRecord{{Partition: 0, Offset: 1, EventID: "E1"}, {Partition: 0, Offset: 2, EventID: "E1"}} // oldest first
+			pub := &cliPub{}
+			if tc.setup != nil {
+				tc.setup(f, st, pub)
+			}
+			var out string
+			var err error
+			for _, args := range tc.runs {
+				out, _, err = runDLQReplay(f, nil, st, pub, args...)
+			}
+			if tc.wantErr == "" && (err != nil || out != tc.wantOut) || tc.wantErr != "" && (err == nil || err.Error() != tc.wantErr) {
+				t.Fatalf("err %v, stdout %q; want err %q, stdout %q", err, out, tc.wantErr, tc.wantOut)
+			}
+			if tc.name == "lock held" && !errors.Is(err, dlq.ErrLocked) {
+				t.Errorf("err %v is not ErrLocked", err)
+			}
+			if len(pub.envs) != tc.publish || st.lockCalls != tc.lockCalls || len(st.unparks) != tc.unparks || !reflect.DeepEqual(f.reads, tc.reads) {
+				t.Errorf("%d publishes, %d locks, %d unparks, reads %v; want %d, %d, %d, %v", len(pub.envs), st.lockCalls, len(st.unparks), f.reads, tc.publish, tc.lockCalls, tc.unparks, tc.reads)
+			}
+			if len(pub.envs) == 1 && (pub.envs[0].EventID != "E1" || st.unparks[0].Offset != 2 || st.unparks[0].Outcome != dlq.OutcomeReplayed) {
+				t.Errorf("published %+v, unpark row %+v; want E1 and a replayed row for 0/2", pub.envs[0], st.unparks[0])
+			}
+			if parked, _, _ := runDLQReplay(f, nil, st, pub, "parked"); tc.unparks == 0 && !strings.HasPrefix(parked, "0/2  E1  ") {
+				t.Errorf("after a failed or dry unpark, dlq parked = %q; want E1 still parked", parked)
+			}
+		})
+	}
+}
+
+// AC6 round-trip (lesson OPS-H7a2b): paste the unpark command dlq replay printed, as printed, and it unparks that event.
+func TestDLQParkRoundTrip(t *testing.T) {
+	for _, c := range []struct{ topic, id string }{{"papers.downloaded.dlq", "01JDLQ2PARK00000000000000"}, {"my dlq", "it's E 1"}} {
+		t.Run(c.id, func(t *testing.T) {
+			f, st := parkDLQ(c.id, c.id, c.id)
+			pub := &cliPub{}
+			out, _, err := runDLQReplay(f, nil, st, pub, "replay", "--topic", c.topic, "--max-replays", "1", "--dry-run")
+			if err != nil || !strings.Contains(out, "0/1  would park  "+c.id+"  (replayed 1 times; unpark: ") ||
+				!strings.Contains(out, "replay summary: published=1 unreplayable=0 parked=2 dry_run=true\n") || len(st.marks) != 0 {
+				t.Fatalf("dry run: err %v, %d marks, stdout:\n%s\nwant 0/1 would park (tally), parked=2, no writes", err, len(st.marks), out)
+			}
+			out, _, err = runDLQReplay(f, nil, st, pub, "replay", "--topic", c.topic, "--max-replays", "1")
+			if err != nil || !strings.Contains(out, "0/1  PARKED  "+c.id+"  (replayed 1 times; unpark: ") ||
+				!strings.Contains(out, "replay summary: published=1 unreplayable=0 parked=2 dry_run=false\n") || len(pub.envs) != 1 {
+				t.Fatalf("replay: err %v, %d publishes, stdout:\n%s", err, len(pub.envs), out)
+			}
+			line, _, _ := strings.Cut(out[strings.LastIndex(out, "PARKED"):], "\n")
+			_, cmd, _ := strings.Cut(line, "unpark: ")
+			args := shellSplit(strings.TrimSuffix(cmd, ")"))
+			if len(args) < 3 || args[0] != "arxivlens" || args[1] != "dlq" {
+				t.Fatalf("printed unpark command %q splits to %q", cmd, args)
+			}
+			f.reads = nil
+			out, _, err = runDLQReplay(f, nil, st, pub, args[2:]...)
+			if err != nil || out != "0/2  UNPARKED "+c.id+" -> papers.downloaded\n" || len(pub.envs) != 2 || pub.envs[1].EventID != c.id ||
+				len(st.unparks) != 1 || st.unparks[0].EventID != c.id || !reflect.DeepEqual(f.reads, []string{"0:2-3"}) {
+				t.Errorf("pasted %q: err %v, stdout %q, %d publishes, unparks %+v, reads %v; want %s's newest copy 0/2 unparked", args, err, out, len(pub.envs), st.unparks, f.reads, c.id)
+			}
+		})
+	}
+}
+
+// shellSplit splits a line as a POSIX shell would for the forms shellQuote prints: bare words, '...' and \' between quotes.
+func shellSplit(s string) []string {
+	var out []string
+	var cur strings.Builder
+	inQ, have := false, false
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case inQ && c == '\'':
+			inQ = false
+		case inQ:
+			cur.WriteByte(c)
+		case c == '\'':
+			inQ, have = true, true
+		case c == '\\' && i+1 < len(s):
+			i++
+			cur.WriteByte(s[i])
+			have = true
+		case c == ' ':
+			if have {
+				out, have = append(out, cur.String()), false
+				cur.Reset()
+			}
+		default:
+			cur.WriteByte(c)
+			have = true
+		}
+	}
+	if have {
+		out = append(out, cur.String())
+	}
+	return out
 }
