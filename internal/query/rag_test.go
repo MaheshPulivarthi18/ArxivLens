@@ -10,7 +10,9 @@ import (
 	"math"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -561,12 +563,16 @@ func TestAskResponseShapeAndConstructor(t *testing.T) {
 	}
 	// AI-8a (ADR-0014): page and quote appear only when set; every key keeps its JSON type.
 	page := 4
-	full, _ := json.Marshal(Citation{Page: &page, Quote: "q"})
+	// B-CITE (ADR-0025): authors and published_year likewise; an empty author list is omitted too, never [] or null.
+	full, _ := json.Marshal(Citation{Page: &page, Quote: "q", Authors: []string{"A"}, PublishedYear: 2017})
 	var m map[string]any
 	_ = json.Unmarshal(full, &m)
 	types := map[string]string{"marker": "float64", "arxiv_id": "string", "title": "string", "chunk_id": "float64", "section": "string",
 		"content": "string", "pdf_url": "string", "score": "float64", "supported": "bool", "paper_version": "float64", "page": "float64",
-		"quote": "string", "status": "string"}
+		"quote": "string", "status": "string", "authors": "[]interface {}", "published_year": "float64"}
+	if empty, _ := json.Marshal(Citation{Authors: []string{}}); !reflect.DeepEqual(sortedKeys(empty), want) {
+		t.Errorf("citation with empty authors: keys %v, want %v", sortedKeys(empty), want)
+	}
 	for k, want := range types {
 		if got := fmt.Sprintf("%T", m[k]); got != want || len(m) != len(types) {
 			t.Errorf("citation key %q has JSON type %s, want %s (keys %v)", k, got, want, sortedKeys(full))
@@ -735,7 +741,8 @@ func checkEvidence(t *testing.T, got []Citation, hits []SearchHit, scores []floa
 	for i, c := range got {
 		h := hits[i]
 		if c.Marker != i+1 || c.ChunkID != h.ChunkID || c.ArxivID != h.ArxivID || c.Title != h.Title ||
-			c.Section != h.SectionTitle || c.Content != h.Content || c.PDFURL != "https://arxiv.org/pdf/"+h.ArxivID+".pdf" {
+			c.Section != h.SectionTitle || c.Content != h.Content || c.PDFURL != "https://arxiv.org/pdf/"+h.ArxivID+".pdf" ||
+			!slices.Equal(c.Authors, h.Authors) || c.PublishedYear != h.PublishedYear {
 			t.Errorf("evidence %d = %+v, want hit %+v with marker %d", i, c, h, i+1)
 		}
 		if c.Score != scores[i] || c.Supported {
@@ -1399,6 +1406,133 @@ func TestCitationProvenance(t *testing.T) {
 				t.Errorf("v%d %s: %s", tc.version, resp.AnswerKind, raw)
 			}
 		}
+	}
+}
+
+// citeMeta is the ADR-0025 paper metadata of batchHits by chunk ID. Chunk 2 has none, so its citations omit both keys.
+var citeMeta = map[int64]struct {
+	authors []string
+	year    int
+}{1: {[]string{"Ada Lovelace", "Alan Turing"}, 2017}, 3: {[]string{"Grace Hopper"}, 1991}}
+
+// metaHits is batchHits with citeMeta set (each hit's own copy of the author list).
+func metaHits() []SearchHit {
+	hits := batchHits()
+	for i := range hits {
+		m := citeMeta[hits[i].ChunkID]
+		hits[i].Authors, hits[i].PublishedYear = slices.Clone(m.authors), m.year
+	}
+	return hits
+}
+
+// checkCitationMeta: every citation carries its paper's authors (in order) and year, and the /v1/ask JSON (writeJSON
+// marshals the AskResponse) has each key exactly when the value is known.
+func checkCitationMeta(t *testing.T, name string, resp *AskResponse, wantN int) {
+	t.Helper()
+	if len(resp.Citations) != wantN {
+		t.Fatalf("%s: %d citations, want %d: %+v", name, len(resp.Citations), wantN, resp)
+	}
+	raw, _ := json.Marshal(resp)
+	var body struct{ Citations []map[string]json.RawMessage }
+	if err := json.Unmarshal(raw, &body); err != nil || len(body.Citations) != wantN {
+		t.Fatalf("%s: JSON %s (%v)", name, raw, err)
+	}
+	for i, c := range resp.Citations {
+		m := citeMeta[c.ChunkID]
+		if !slices.Equal(c.Authors, m.authors) || c.PublishedYear != m.year {
+			t.Errorf("%s: chunk %d authors %q year %d, want %q %d", name, c.ChunkID, c.Authors, c.PublishedYear, m.authors, m.year)
+		}
+		wantAuthors, wantYear := "", ""
+		if m.authors != nil {
+			b, _ := json.Marshal(m.authors)
+			wantAuthors, wantYear = string(b), strconv.Itoa(m.year)
+		}
+		if got := string(body.Citations[i]["authors"]); got != wantAuthors {
+			t.Errorf("%s: chunk %d JSON authors %q, want %q (empty = key absent)", name, c.ChunkID, got, wantAuthors)
+		}
+		if got := string(body.Citations[i]["published_year"]); got != wantYear {
+			t.Errorf("%s: chunk %d JSON published_year %q, want %q (empty = key absent)", name, c.ChunkID, got, wantYear)
+		}
+	}
+}
+
+// B-CITE AC3 (ADR-0025): newCitation copies authors and published_year from the hit, and the author list is a copy,
+// so changing either side afterwards (as a later request reusing a hit could) never changes the other.
+func TestCitationPaperMetadata(t *testing.T) {
+	hit := ragHit(1, "Method", 0.9)
+	hit.Authors, hit.PublishedYear = []string{"Ada Lovelace", "Alan Turing"}, 2017
+	c := newCitation(1, hit, 0.9, StatusSupported)
+	hit.Authors[0], hit.PublishedYear = "Mallory", 1999
+	if !reflect.DeepEqual(c.Authors, []string{"Ada Lovelace", "Alan Turing"}) || c.PublishedYear != 2017 {
+		t.Errorf("after mutating the hit: citation authors %q year %d, want [Ada Lovelace Alan Turing] 2017", c.Authors, c.PublishedYear)
+	}
+	if len(c.Authors) > 1 {
+		c.Authors[1] = "Eve"
+	}
+	if hit.Authors[1] != "Alan Turing" {
+		t.Errorf("mutating the citation changed the hit: %q", hit.Authors)
+	}
+	for _, authors := range [][]string{nil, {}} {
+		h := ragHit(2, "Results", 0.9)
+		h.Authors = authors
+		raw, _ := json.Marshal(newCitation(1, h, 0, StatusUnverified))
+		if strings.Contains(string(raw), `"authors"`) || strings.Contains(string(raw), `"published_year"`) {
+			t.Errorf("unknown metadata (authors %#v, year 0) must be omitted: %s", authors, raw)
+		}
+	}
+}
+
+// B-CITE AC3 (ADR-0025): answers and every refusal's evidence (ADR-0003, ADR-0011) carry the metadata, because it
+// describes the paper, not the check. Changing the hits after the call does not change the response.
+func TestAskCitationsCarryPaperMetadata(t *testing.T) {
+	captureLog(t)
+	ctx := context.Background()
+	paraphrase := "The proposed method is reported to raise benchmark accuracy [1]. Training follows the described setup [2]. Results are discussed further [3]."
+	for _, tc := range []struct {
+		name, reason string
+		ask          func(hits []SearchHit) *AskResponse
+	}{
+		{"quoted answer", "", func(h []SearchHit) *AskResponse {
+			resp, _ := newRAG(h, simVerifier(constSim(0.9))).Ask(ctx, "q", nil, 3)
+			return resp
+		}},
+		{"synthesized answer", "", func(h []SearchHit) *AskResponse {
+			r, _ := llmRAG(h, simVerifier(constSim(0.9)), llmtest.Reply(`{"claims": [{"text": "It raises accuracy.", "citations": [1, 2, 3]}]}`))
+			resp, _ := r.Ask(ctx, "q", nil, 3)
+			return resp
+		}},
+		{"all_citations_unsupported", reasonAllUnsupported, func(h []SearchHit) *AskResponse {
+			return (&RAGService{verifier: simVerifier(constSim(0.3))}).finalize(ctx, "t", paraphrase, h)
+		}},
+		{"verification_unavailable", reasonVerificationUnavailable, func(h []SearchHit) *AskResponse {
+			return (&RAGService{verifier: &fakeVerifier{err: errors.New("down")}}).finalize(ctx, "t", paraphrase, h)
+		}},
+		{"insufficient_evidence", reasonInsufficientEvidence, func(h []SearchHit) *AskResponse {
+			r, _ := llmRAG(h, simVerifier(constSim(1)), llmtest.Reply(`{"claims": [], "insufficient_evidence": true}`))
+			resp, _ := r.Ask(ctx, "q", nil, 3)
+			return resp
+		}},
+		{"relevance_unavailable", reasonRelevanceUnavailable, func(h []SearchHit) *AskResponse {
+			for i := range h {
+				h[i].RerankScore, h[i].poolRank = 0, i+1 // the ADR-0010 fallback
+			}
+			resp, _ := newRAG(h, simVerifier(constSim(0.9))).Ask(ctx, "q", nil, 3)
+			return resp
+		}},
+	} {
+		hits := metaHits()
+		resp := tc.ask(hits)
+		if resp == nil || resp.RefusalReason != tc.reason {
+			t.Fatalf("%s: response %+v, want refusal_reason %q", tc.name, resp, tc.reason)
+		}
+		checkCitationInvariants(t, resp)
+		checkCitationMeta(t, tc.name, resp, 3)
+		for i := range hits {
+			if len(hits[i].Authors) > 0 {
+				hits[i].Authors[0] = "Mallory"
+			}
+		}
+		checkCitationMeta(t, tc.name+" after mutating the hits", resp, 3)
 	}
 }
 
