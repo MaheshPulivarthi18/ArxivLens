@@ -376,14 +376,16 @@ func TestDLQReplayNeedsPostgres(t *testing.T) {
 	saved := cfg
 	t.Cleanup(func() { cfg = saved })
 	cfg = &config.Config{PostgresURL: "postgres://u:p@127.0.0.1:1/x?sslmode=disable&connect_timeout=2", KafkaBrokers: []string{"127.0.0.1:1"}}
-	cmd := newRootCmd(newDLQCmd())
-	var out, errOut bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetErr(&errOut)
-	cmd.SetArgs([]string{"dlq", "replay", "--topic", "t.dlq"})
-	err := cmd.Execute()
-	if err == nil || !strings.Contains(err.Error(), "run 'arxivlens migrate'") || out.Len() != 0 {
-		t.Fatalf("err = %v, stdout %q: want a Postgres error naming 'arxivlens migrate' and no output", err, out.String())
+	for _, args := range [][]string{{"replay"}, {"parked"}, {"unpark", "--event-id", "E"}} { // each names its own command
+		cmd := newRootCmd(newDLQCmd())
+		var out, errOut bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&errOut)
+		cmd.SetArgs(append([]string{"dlq"}, append(args, "--topic", "t.dlq")...))
+		err := cmd.Execute()
+		if err == nil || !strings.HasPrefix(err.Error(), "dlq "+args[0]+": needs a migrated PostgreSQL") || !strings.Contains(err.Error(), "run 'arxivlens migrate'") || out.Len() != 0 {
+			t.Fatalf("dlq %s: err = %v, stdout %q: want a Postgres error naming the command and 'arxivlens migrate', no output", args[0], err, out.String())
+		}
 	}
 }
 

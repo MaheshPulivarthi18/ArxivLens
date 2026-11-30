@@ -347,7 +347,10 @@ func (s *fakeStore) Parked(_ context.Context, _ string, ev string) ([]ParkedReco
 	return rows, nil
 }
 
-func (s *fakeStore) MarkUnparked(_ context.Context, r Resolution) error {
+func (s *fakeStore) MarkUnparked(ctx context.Context, r Resolution) error {
+	if err := ctx.Err(); err != nil { // like pgx: a cancelled ctx fails the tx
+		return err
+	}
 	n := 0
 	s.seq++
 	for k, p := range s.parked {

@@ -176,6 +176,21 @@ func TestReplayCountUnpark_Integration(t *testing.T) {
 	if n, err := s.ReplayCount(ctx, topic, "E"); err != nil || n != 3 {
 		t.Fatalf("ReplayCount before unpark = %d, %v; want 3", n, err)
 	}
+	// Another event's unpark here, and E's own unpark in another DLQ, must not restart E's count (X2, X3).
+	for _, r := range []Resolution{
+		{DLQTopic: topic, Partition: 1, Offset: 2, Outcome: OutcomeParked, TargetTopic: "papers.downloaded", EventID: "F", Replays: 1},
+		{DLQTopic: topic + ".other", Partition: 0, Offset: 1, Outcome: OutcomeParked, TargetTopic: "papers.downloaded", EventID: "E", Replays: 1},
+	} {
+		if err := s.MarkResolved(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.MarkUnparked(ctx, Resolution{DLQTopic: r.DLQTopic, Partition: r.Partition, Offset: r.Offset, EventID: r.EventID}); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := s.ReplayCount(ctx, topic, "E"); err != nil || n != 3 {
+			t.Fatalf("ReplayCount of E in %s after unparking %s in %s = %d, %v; want 3 (unchanged)", topic, r.EventID, r.DLQTopic, n, err)
+		}
+	}
 	unpark := Resolution{DLQTopic: topic, Partition: 0, Offset: 3, TargetTopic: "papers.downloaded", EventID: "E"}
 	if err := s.MarkUnparked(ctx, unpark); err != nil {
 		t.Fatal(err)

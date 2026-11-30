@@ -373,7 +373,7 @@ func newDLQCmd() *cobra.Command {
 	}, func(ctx context.Context) (dlq.Publisher, dlq.Store, func(), error) {
 		database, err := db.Connect(ctx, cfg.PostgresURL)
 		if err != nil { // before any Kafka read
-			return nil, nil, nil, fmt.Errorf("dlq replay needs a migrated PostgreSQL (DATABASE_URL; run 'arxivlens migrate'): %w", err)
+			return nil, nil, nil, fmt.Errorf("needs a migrated PostgreSQL (DATABASE_URL; run 'arxivlens migrate'): %w", err)
 		}
 		producer, err := kafka.NewProducer(cfg.KafkaBrokers)
 		if err != nil {
@@ -387,7 +387,8 @@ func newDLQCmd() *cobra.Command {
 // withDLQManager builds a reader, runs fn on a Manager that holds it, and closes the reader on every path.
 // list and inspect only call List through here, so List never runs on a nil-reader Manager (OPS-H7a2 AC7).
 // replay passes deps: the Postgres store and the producer are built (and closed) here, after the reader.
-func withDLQManager(newReader func() (dlqReader, error), deps replayDeps, fn func(context.Context, *dlq.Manager) error) error {
+// name is the subcommand (replay, parked, unpark): a deps error names it, e.g. "dlq parked: needs a migrated PostgreSQL ...".
+func withDLQManager(name string, newReader func() (dlqReader, error), deps replayDeps, fn func(context.Context, *dlq.Manager) error) error {
 	r, err := newReader()
 	if err != nil {
 		return err
@@ -400,7 +401,7 @@ func withDLQManager(newReader func() (dlqReader, error), deps replayDeps, fn fun
 	if deps != nil {
 		var closeFn func()
 		if pub, store, closeFn, err = deps(ctx); err != nil {
-			return err
+			return fmt.Errorf("dlq %s: %w", name, err)
 		}
 		defer closeFn()
 	}
@@ -469,7 +470,7 @@ func newDLQCmdWith(newReader func() (dlqReader, error), deps replayDeps) *cobra.
 				opt.From = c
 			}
 			out, errOut := cmd.OutOrStdout(), cmd.ErrOrStderr()
-			return withDLQManager(newReader, nil, func(ctx context.Context, mgr *dlq.Manager) error {
+			return withDLQManager(cmd.Name(), newReader, nil, func(ctx context.Context, mgr *dlq.Manager) error {
 				fmt.Fprintf(out, "=== DLQ topic: %s ===\n", topic)
 				n := 0
 				for {
@@ -511,7 +512,7 @@ func newDLQCmdWith(newReader func() (dlqReader, error), deps replayDeps) *cobra.
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			out := cmd.OutOrStdout()
-			return withDLQManager(newReader, nil, func(ctx context.Context, mgr *dlq.Manager) error {
+			return withDLQManager(cmd.Name(), newReader, nil, func(ctx context.Context, mgr *dlq.Manager) error {
 				opt, seen := dlq.ListOptions{PageSize: 500}, 0
 				for {
 					page, err := mgr.List(ctx, topic, opt) // From is always >= the snapshot's Low here, so no expiry Warnings
@@ -560,7 +561,7 @@ func newDLQCmdWith(newReader func() (dlqReader, error), deps replayDeps) *cobra.
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			out, errOut := cmd.OutOrStdout(), cmd.ErrOrStderr()
-			return withDLQManager(newReader, deps, func(ctx context.Context, mgr *dlq.Manager) error {
+			return withDLQManager(cmd.Name(), newReader, deps, func(ctx context.Context, mgr *dlq.Manager) error {
 				res, err := mgr.Replay(ctx, topic, dlq.ReplayOptions{ErrorType: errorType, Limit: limit, DryRun: dryRun, MaxReplays: maxReplays})
 				printReplay(out, errOut, topic, dryRun, res)
 				return err
@@ -579,7 +580,7 @@ func newDLQCmdWith(newReader func() (dlqReader, error), deps replayDeps) *cobra.
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			out := cmd.OutOrStdout()
-			return withDLQManager(newReader, deps, func(ctx context.Context, mgr *dlq.Manager) error {
+			return withDLQManager(cmd.Name(), newReader, deps, func(ctx context.Context, mgr *dlq.Manager) error {
 				rows, err := mgr.Parked(ctx, topic)
 				if err != nil {
 					return err
@@ -605,7 +606,7 @@ func newDLQCmdWith(newReader func() (dlqReader, error), deps replayDeps) *cobra.
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			out := cmd.OutOrStdout()
-			return withDLQManager(newReader, deps, func(ctx context.Context, mgr *dlq.Manager) error {
+			return withDLQManager(cmd.Name(), newReader, deps, func(ctx context.Context, mgr *dlq.Manager) error {
 				res, err := mgr.Unpark(ctx, topic, eventID, dryRun)
 				if err != nil {
 					return err

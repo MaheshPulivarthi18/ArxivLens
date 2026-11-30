@@ -417,8 +417,11 @@ func (m *Manager) replayPartition(ctx context.Context, topic string, p int32, op
 }
 
 // storeError points at `arxivlens migrate` when the replay tables or Postgres itself are not there.
-func storeError(err error) error {
-	return fmt.Errorf("dlq replay needs a migrated PostgreSQL (DATABASE_URL; run 'arxivlens migrate'): %w", err)
+func storeError(err error) error { return storeErrorFor("replay", err) }
+
+// storeErrorFor names the dlq subcommand (replay, parked, unpark) whose store call failed.
+func storeErrorFor(cmd string, err error) error {
+	return fmt.Errorf("dlq %s needs a migrated PostgreSQL (DATABASE_URL; run 'arxivlens migrate'): %w", cmd, err)
 }
 
 // Parked lists the topic's parked events, one entry per event_id: its newest parked copy (B-DLQ2 Q6). Postgres only.
@@ -428,7 +431,7 @@ func (m *Manager) Parked(ctx context.Context, topic string) ([]ParkedRecord, err
 	}
 	rows, err := m.store.Parked(ctx, topic, "")
 	if err != nil {
-		return nil, storeError(err)
+		return nil, storeErrorFor("parked", err)
 	}
 	var out []ParkedRecord
 	seen := map[string]bool{}
@@ -459,7 +462,7 @@ func (m *Manager) Unpark(ctx context.Context, topic, eventID string, dryRun bool
 	if !dryRun {
 		unlock, ok, holder, err := m.store.TryLock(ctx, topic)
 		if err != nil {
-			return res, storeError(err)
+			return res, storeErrorFor("unpark", err)
 		}
 		if !ok {
 			return res, &lockedError{topic, holder}
@@ -468,7 +471,7 @@ func (m *Manager) Unpark(ctx context.Context, topic, eventID string, dryRun bool
 	}
 	rows, err := m.store.Parked(ctx, topic, eventID)
 	if err != nil {
-		return res, storeError(err)
+		return res, storeErrorFor("unpark", err)
 	}
 	if len(rows) == 0 {
 		return res, fmt.Errorf("no parked record for event_id %s in %s", eventID, topic)
@@ -512,7 +515,7 @@ func (m *Manager) Unpark(ctx context.Context, topic, eventID string, dryRun bool
 	if err := m.store.MarkUnparked(context.WithoutCancel(ctx), Resolution{DLQTopic: topic, Partition: newest.Partition,
 		Offset: newest.Offset, Outcome: OutcomeReplayed, TargetTopic: res.Target, EventID: eventID}); err != nil {
 		return res, fmt.Errorf("dlq: unpark %s after publishing %d/%d (still parked; a second unpark publishes it again): %w",
-			eventID, newest.Partition, newest.Offset, storeError(err))
+			eventID, newest.Partition, newest.Offset, storeErrorFor("unpark", err))
 	}
 	return res, nil
 }
