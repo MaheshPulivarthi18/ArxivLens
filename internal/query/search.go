@@ -48,6 +48,10 @@ type SearchHit struct {
 	// paper_chunks.page_number is the start page of the chunk's *section*, wrong for later chunks of a
 	// multi-page section; do not "fix" a missing Page by selecting it.
 	Page *int `json:"page,omitempty"`
+	// Authors is papers.authors in arXiv order and PublishedYear the UTC year of papers.published_at (ADR-0025).
+	// Both are omitted when unknown: NULL or empty authors; a NULL date or a year before firstArxivYear.
+	Authors       []string `json:"authors,omitempty"`
+	PublishedYear int      `json:"published_year,omitempty"`
 
 	// poolRank is the hit's 1-based position in the ranked pool before the ADR-0016 top-5 cap: the ADR-0017 fused
 	// order, or RRF order when rerank fell back. Ask uses it to re-rank the hits that pass its relevance cutoff.
@@ -137,6 +141,7 @@ const hybridSearchSQL = `
 		)
 		SELECT c.id, c.content, p.arxiv_id, p.title, COALESCE(ps.title, '') AS section_title, p.version,
 		       (SELECT cp.page_start FROM paper_chunk_pages cp WHERE cp.chunk_id = c.id) AS page,
+		       array_remove(p.authors, NULL) AS authors, EXTRACT(YEAR FROM p.published_at AT TIME ZONE 'UTC')::int AS published_year,
 		       COALESCE(1.0/(60 + v.rank), 0) + COALESCE(1.0/(60 + k.rank), 0) AS rrf_score
 		FROM paper_chunks c
 		JOIN papers p ON p.id = c.paper_id
@@ -205,9 +210,11 @@ func (s *SearchEngine) fetchCandidates(ctx context.Context, queryString string, 
 	var hits []SearchHit
 	for rows.Next() {
 		var h SearchHit
-		if err := rows.Scan(&h.ChunkID, &h.Content, &h.ArxivID, &h.Title, &h.SectionTitle, &h.Version, &h.Page, &h.RRFScore); err != nil {
+		var year *int
+		if err := rows.Scan(&h.ChunkID, &h.Content, &h.ArxivID, &h.Title, &h.SectionTitle, &h.Version, &h.Page, &h.Authors, &year, &h.RRFScore); err != nil {
 			return nil, fmt.Errorf("failed to scan search hit: %w", err)
 		}
+		h.Authors, h.PublishedYear = paperMetadata(h.Authors, year)
 		hits = append(hits, h)
 	}
 	if err := rows.Err(); err != nil {
@@ -215,6 +222,22 @@ func (s *SearchEngine) fetchCandidates(ctx context.Context, queryString string, 
 	}
 
 	return hits, nil
+}
+
+// firstArxivYear is the year arXiv opened. An earlier published year is not a real date: the crawler stores Go's zero
+// time (0001-01-01) when <published> doesn't parse (ADR-0025).
+const firstArxivYear = 1991
+
+// paperMetadata maps the scanned authors and published year to their SearchHit values: NULL or empty authors become
+// nil, and a NULL year or one before firstArxivYear becomes 0, so json omits both (ADR-0025).
+func paperMetadata(authors []string, year *int) ([]string, int) {
+	if len(authors) == 0 {
+		authors = nil
+	}
+	if year == nil || *year < firstArxivYear {
+		return authors, 0
+	}
+	return authors, *year
 }
 
 // rerankAndSort scores hits with one Rerank call, orders them by fused rerank and RRF rank (ADR-0017; ties keep

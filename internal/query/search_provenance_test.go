@@ -173,8 +173,10 @@ func outerSelectColumns(t *testing.T, sql string) []string {
 // The outer SELECT and the rows.Scan in fetchCandidates name the same fields in the same order, so a
 // column/scan mismatch fails here rather than only on real pgvector (db.yml).
 func TestSearchSQLColumnsMatchScan(t *testing.T) {
+	// published_year is scanned into the local `year` (*int), which paperMetadata maps to PublishedYear (ADR-0025).
 	field := map[string]string{"c.id": "ChunkID", "c.content": "Content", "p.arxiv_id": "ArxivID", "p.title": "Title",
-		"section_title": "SectionTitle", "p.version": "Version", "page": "Page", "rrf_score": "RRFScore"}
+		"section_title": "SectionTitle", "p.version": "Version", "page": "Page", "authors": "Authors",
+		"published_year": "year", "rrf_score": "RRFScore"}
 	var fromSQL []string
 	for _, c := range outerSelectColumns(t, hybridSearchSQL) {
 		f, ok := field[c]
@@ -192,10 +194,10 @@ func TestSearchSQLColumnsMatchScan(t *testing.T) {
 		t.Fatalf("found %d rows.Scan calls in search.go, want 1", len(scans))
 	}
 	var fromScan []string
-	for _, m := range regexp.MustCompile(`&h\.(\w+)`).FindAllSubmatch(scans[0][1], -1) {
+	for _, m := range regexp.MustCompile(`&(?:h\.)?(\w+)`).FindAllSubmatch(scans[0][1], -1) {
 		fromScan = append(fromScan, string(m[1]))
 	}
-	want := []string{"ChunkID", "Content", "ArxivID", "Title", "SectionTitle", "Version", "Page", "RRFScore"}
+	want := []string{"ChunkID", "Content", "ArxivID", "Title", "SectionTitle", "Version", "Page", "Authors", "year", "RRFScore"}
 	if !reflect.DeepEqual(fromSQL, want) || !reflect.DeepEqual(fromScan, want) {
 		t.Fatalf("SELECT fields %v, scan fields %v, want both %v", fromSQL, fromScan, want)
 	}
@@ -204,7 +206,13 @@ func TestSearchSQLColumnsMatchScan(t *testing.T) {
 // pageColumn is the outer-SELECT line ING-11b adds: a PK lookup, so it can't add or drop hits (design ING-11 Q3).
 const pageColumn = "\n\t\t       (SELECT cp.page_start FROM paper_chunk_pages cp WHERE cp.chunk_id = c.id) AS page,"
 
-// AC4: RET-2 only adds ", p.version" and ING-11b only adds pageColumn to the outer SELECT. Everything else
+// metaColumn is the outer-SELECT line B-CITE adds (ADR-0025): columns of the papers row already joined, so it can't
+// add or drop hits either. array_remove drops NULL elements, which pgx can't scan into a string.
+const metaColumn = "\n\t\t       array_remove(p.authors, NULL) AS authors, " +
+	"EXTRACT(YEAR FROM p.published_at AT TIME ZONE 'UTC')::int AS published_year,"
+
+// AC4: RET-2 only adds ", p.version", ING-11b only adds pageColumn and B-CITE only adds metaColumn to the outer
+// SELECT. Everything else
 // (both RRF arms, rrf_score, joins, ORDER BY, LIMIT) is byte-identical to the query before RET-2 (golden copy below).
 func TestSearchSQLOuterSelectOnly(t *testing.T) {
 	if strings.Count(hybridSearchSQL, " p.version,") != 1 {
@@ -213,10 +221,14 @@ func TestSearchSQLOuterSelectOnly(t *testing.T) {
 	if strings.Count(hybridSearchSQL, pageColumn) != 1 {
 		t.Fatalf("hybridSearchSQL must hold the page subquery line exactly once")
 	}
+	if strings.Count(hybridSearchSQL, metaColumn) != 1 {
+		t.Fatalf("hybridSearchSQL must hold the authors/published_year line exactly once")
+	}
 	if vectorHitsSQL != goldenVectorHitsSQL {
 		t.Fatalf("vectorHitsSQL changed:\n%s", vectorHitsSQL)
 	}
 	got := strings.Replace(strings.Replace(hybridSearchSQL, " p.version,", "", 1), pageColumn, "", 1)
+	got = strings.Replace(got, metaColumn, "", 1)
 	if got != goldenHybridSearchSQL {
 		t.Fatalf("hybridSearchSQL changed beyond the outer SELECT:\n got %q\nwant %q", got, goldenHybridSearchSQL)
 	}
