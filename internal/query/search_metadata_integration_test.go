@@ -66,6 +66,8 @@ func TestSearchProvenancePaperMetadata(t *testing.T) {
 	seed := []seedPaper{
 		// AC1: known authors in arXiv order and the year
 		{"meta.00001", `ARRAY['Ada Lovelace','Alan Turing']`, `'2017-06-12'::timestamptz`, []string{"Ada Lovelace", "Alan Turing"}, 2017},
+		// stored order kept when it isn't alphabetical, so a sort (or any reorder) fails this row
+		{"meta.00006", `ARRAY['Alan Turing','Ada Lovelace','Grace Hopper']`, `'2024-03-01'::timestamptz`, []string{"Alan Turing", "Ada Lovelace", "Grace Hopper"}, 2024},
 		// AC1: NULL authors and the crawler's zero time (Go time.Time{}) are unknown
 		{"meta.00002", `NULL`, `'0001-01-01 00:00:00+00'::timestamptz`, nil, 0},
 		// a NULL element (hand-inserted row) is dropped instead of failing the scan; NULL date
