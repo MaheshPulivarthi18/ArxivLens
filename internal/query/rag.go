@@ -10,6 +10,7 @@ import (
 	"math"
 	"math/rand"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -58,6 +59,10 @@ type Citation struct {
 	Page         *int   `json:"page,omitempty"`  // start page of the chunk, when recorded
 	Quote        string `json:"quote,omitempty"` // in Content after normQuote; only on supported citations
 	Status       string `json:"status"`          // StatusSupported, StatusUnsupported or StatusUnverified
+	// ADR-0025 paper metadata, copied from the hit on answers and refusals alike (it describes the paper, not the
+	// check): papers.authors in arXiv order and the UTC year of papers.published_at; omitted when unknown.
+	Authors       []string `json:"authors,omitempty"`
+	PublishedYear int      `json:"published_year,omitempty"`
 }
 
 // Citation statuses (ADR-0014). Unsupported: a check ran and failed. Unverified: no check ran for this citation
@@ -811,6 +816,7 @@ func newCitation(marker int, hit SearchHit, score float64, status string) Citati
 		p := *hit.Page // copy: the citation must not alias the hit
 		c.Page = &p
 	}
+	c.Authors, c.PublishedYear = slices.Clone(hit.Authors), hit.PublishedYear // Clone: the citation must not alias the hit
 	return c
 }
 
