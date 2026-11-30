@@ -78,13 +78,16 @@ jobs:
           grep -E '^column\|paper_chunk_pages\.page_start\|integer$' /tmp/run1.txt
           grep -E '^column\|dlq_replay_checkpoints\.next_offset\|bigint$' /tmp/run1.txt
           grep -E '^column\|dlq_replay_log\.dlq_offset\|bigint$' /tmp/run1.txt
+          grep -E '^column\|dlq_replay_parked\.unparked_at\|timestamp with time zone$' /tmp/run1.txt
+          grep -E '^index\|dlq_replay_parked_event_idx\|.*\(dlq_topic, event_id\)$' /tmp/run1.txt
+          grep -E '^index\|dlq_replay_log_event_idx\|.*ON public\.dlq_replay_log .*\(dlq_topic, event_id\)$' /tmp/run1.txt
       - name: Migrate run 2 (idempotent, schema unchanged)
         run: |
           ./bin/arxivlens migrate
           $PSQL -At < /tmp/snapshot.sql > /tmp/run2.txt
           diff -u /tmp/run1.txt /tmp/run2.txt
           echo "Schema identical after run 2: $(wc -l < /tmp/run2.txt) objects (extensions, columns, indexes)"
-          grep -E '^column\|dlq_replay_(checkpoints|log)\.' /tmp/run2.txt
+          grep -E '^column\|dlq_replay_(checkpoints|log|parked)\.' /tmp/run2.txt
       - name: Migration 000004 down drops the DLQ replay tables (then up again)
         run: |
           $PSQL < migrations/000004_dlq_replay.down.sql
@@ -92,6 +95,16 @@ jobs:
           echo "dlq_replay tables after 000004 down: $left"
           [ "$left" = 0 ] || { echo "::error::000004 down left $left table(s)"; exit 1; }
           $PSQL < migrations/000004_dlq_replay.up.sql
+      - name: Migration 000006 down drops the parked table and index (then up again)
+        run: |
+          objs() { $PSQL -At -c "SELECT (SELECT count(*) FROM information_schema.tables WHERE table_name = 'dlq_replay_parked') + (SELECT count(*) FROM pg_indexes WHERE indexname IN ('dlq_replay_parked_event_idx', 'dlq_replay_log_event_idx'))"; }
+          $PSQL < migrations/000006_dlq_replay_parked.up.sql # the 000004 step above dropped dlq_replay_log and its index
+          [ "$(objs)" = 3 ] || { echo "::error::000006 up: $(objs) of 3 objects"; exit 1; }
+          $PSQL < migrations/000006_dlq_replay_parked.down.sql
+          echo "000006 objects after down: $(objs); dlq_replay_log still there: $($PSQL -At -c "SELECT count(*) FROM information_schema.tables WHERE table_name = 'dlq_replay_log'")"
+          [ "$(objs)" = 0 ] || { echo "::error::000006 down left $(objs) object(s)"; exit 1; }
+          $PSQL < migrations/000006_dlq_replay_parked.up.sql
+          echo "000006 objects after up again: $(objs)"; [ "$(objs)" = 3 ] || exit 1
       - name: pgvector >= 0.8.0 (hnsw.iterative_scan, OPS-H5)
         run: |
           MIN=0.8.0
@@ -142,15 +155,16 @@ jobs:
           left="$($PSQL -At -c "SELECT count(*) FROM crawl_watermarks WHERE category LIKE 'it-test.%'")"
           echo "crawl_watermarks rows left by the tests (category LIKE 'it-test.%'): $left"
           [ "$left" = 0 ] || { echo "::error::test rows not cleaned up"; exit 1; }
-      - name: DLQ reader on real Kafka + replay Store, lock and resume on real Postgres (B-PIPE)
+      - name: DLQ reader on real Kafka + replay Store, lock, resume and parking on real Postgres (B-PIPE, B-DLQ2)
         run: |
           set -o pipefail
           go vet -tags integration ./internal/dlq/
           KAFKA_BROKERS=localhost:9092 go test -tags integration -race -count=1 -v -timeout 10m ./internal/dlq/ | tee /tmp/dlq-it.txt
           if grep -q -- '--- SKIP' /tmp/dlq-it.txt; then echo "::error::DLQ integration tests skipped"; exit 1; fi
-          for t in TestReadStopsAtSnapshot_Integration TestPGStore_Integration TestAdvisoryLock_Integration TestReplayResumes_Integration; do
+          for t in TestReadStopsAtSnapshot_Integration TestPGStore_Integration TestAdvisoryLock_Integration TestReplayResumes_Integration \
+            TestParkedStore_Integration TestReplayCountUnpark_Integration TestMarkParkedAtomic_Integration; do
             grep -q -- "--- PASS: $t " /tmp/dlq-it.txt || { echo "::error::$t did not pass"; exit 1; }
           done
-          left="$($PSQL -At -c "SELECT (SELECT count(*) FROM dlq_replay_log WHERE dlq_topic LIKE 'it.dlq.%') + (SELECT count(*) FROM dlq_replay_checkpoints WHERE dlq_topic LIKE 'it.dlq.%')")"
+          left="$($PSQL -At -c "SELECT (SELECT count(*) FROM dlq_replay_log WHERE dlq_topic LIKE 'it.dlq.%') + (SELECT count(*) FROM dlq_replay_checkpoints WHERE dlq_topic LIKE 'it.dlq.%') + (SELECT count(*) FROM dlq_replay_parked WHERE dlq_topic LIKE 'it.dlq.%') + (SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'it_dlq_%')")"
           echo "dlq_replay rows left by the tests (dlq_topic LIKE 'it.dlq.%'): $left"
           [ "$left" = 0 ] || { echo "::error::test rows not cleaned up"; exit 1; }

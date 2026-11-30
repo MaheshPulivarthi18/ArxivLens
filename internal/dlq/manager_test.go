@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -284,10 +285,18 @@ func (f *fakePublisher) Publish(_ context.Context, topic string, e events.EventE
 	return nil
 }
 
-// fakeStore is an in-memory Store: per-partition checkpoints, a log of resolved offsets, an optional held lock.
+// fakeStore is an in-memory Store: per-partition checkpoints, a log of resolved offsets, parked rows, an optional held
+// lock. seq orders writes (Postgres now()): ReplayCount counts replayed rows with seq >= the event's last unpark.
 type fakeStore struct {
 	cps         map[int32]int64
 	log         map[string]Resolution // "P/O"
+	parked      map[string]Resolution // "P/O"
+	out         map[string]bool       // "P/O" parked rows that were unparked
+	seq         int
+	at          map[string]int // "P/O" of log and parked rows -> write seq
+	unparkedAt  map[string]int // event_id -> seq of its last unpark
+	calls       []Resolution   // every MarkResolved
+	countErr    error
 	held        bool
 	lockCalls   int
 	unlocks     int
@@ -299,7 +308,59 @@ type fakeStore struct {
 }
 
 func newFakeStore() *fakeStore {
-	return &fakeStore{cps: map[int32]int64{}, log: map[string]Resolution{}}
+	return &fakeStore{cps: map[int32]int64{}, log: map[string]Resolution{}, parked: map[string]Resolution{}, out: map[string]bool{},
+		at: map[string]int{}, unparkedAt: map[string]int{}}
+}
+
+// prior writes n replayed log rows for ev on partition 9 (not in any test topic), as earlier replay runs would have.
+func (s *fakeStore) prior(ev string, n int) {
+	for i := 0; i < n; i++ {
+		s.seq++
+		k := fmt.Sprintf("9/%d", s.seq)
+		s.log[k], s.at[k] = Resolution{Partition: 9, Offset: int64(s.seq), Outcome: OutcomeReplayed, EventID: ev}, s.seq
+	}
+}
+
+func (s *fakeStore) ReplayCount(_ context.Context, _ string, ev string) (int, error) {
+	n := 0
+	for k, r := range s.log {
+		if r.Outcome == OutcomeReplayed && r.EventID == ev && s.at[k] >= s.unparkedAt[ev] {
+			n++
+		}
+	}
+	return n, s.countErr
+}
+
+func (s *fakeStore) Parked(_ context.Context, _ string, ev string) ([]ParkedRecord, error) {
+	var keys []string
+	for k, r := range s.parked {
+		if !s.out[k] && (ev == "" || r.EventID == ev) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool { return s.at[keys[i]] > s.at[keys[j]] }) // newest first
+	var rows []ParkedRecord
+	for _, k := range keys {
+		r := s.parked[k]
+		rows = append(rows, ParkedRecord{Partition: r.Partition, Offset: r.Offset, EventID: r.EventID, TargetTopic: r.TargetTopic, Replays: r.Replays})
+	}
+	return rows, nil
+}
+
+func (s *fakeStore) MarkUnparked(_ context.Context, r Resolution) error {
+	n := 0
+	s.seq++
+	for k, p := range s.parked {
+		if p.EventID == r.EventID && !s.out[k] {
+			s.out[k], n = true, n+1
+		}
+	}
+	if n == 0 {
+		return errors.New("no parked row left")
+	}
+	k := fmt.Sprintf("%d/%d", r.Partition, r.Offset)
+	s.log[k], s.at[k], s.unparkedAt[r.EventID] = r, s.seq, s.seq
+	return nil
 }
 
 func (s *fakeStore) TryLock(context.Context, string) (func(), bool, string, error) {
@@ -327,9 +388,11 @@ func (s *fakeStore) Resolved(_ context.Context, _ string, p int32, from int64) (
 		return nil, s.resolvedErr
 	}
 	out := map[int64]bool{}
-	for _, r := range s.log {
-		if r.Partition == p && r.Offset >= from {
-			out[r.Offset] = true
+	for _, m := range []map[string]Resolution{s.log, s.parked} {
+		for _, r := range m {
+			if r.Partition == p && r.Offset >= from {
+				out[r.Offset] = true
+			}
 		}
 	}
 	return out, nil
@@ -337,6 +400,7 @@ func (s *fakeStore) Resolved(_ context.Context, _ string, p int32, from int64) (
 
 func (s *fakeStore) MarkResolved(ctx context.Context, r Resolution) error {
 	s.marks++
+	s.calls = append(s.calls, r)
 	if err := ctx.Err(); err != nil { // like pgx: a cancelled ctx fails the tx
 		return err
 	}
@@ -344,8 +408,12 @@ func (s *fakeStore) MarkResolved(ctx context.Context, r Resolution) error {
 		s.failMarkAt = ""
 		return errors.New("connection reset")
 	}
-	if r.Outcome != "" {
-		s.log[fmt.Sprintf("%d/%d", r.Partition, r.Offset)] = r
+	if k := fmt.Sprintf("%d/%d", r.Partition, r.Offset); r.Outcome == OutcomeParked {
+		s.seq++
+		s.parked[k], s.at[k] = r, s.seq
+	} else if r.Outcome != "" {
+		s.seq++
+		s.log[k], s.at[k] = r, s.seq
 	}
 	if r.Next > s.cps[r.Partition] {
 		s.cps[r.Partition] = r.Next
@@ -632,5 +700,173 @@ func TestReplayCommitSurvivesCancel(t *testing.T) {
 	if err != nil || st.log["0/0"].Outcome != OutcomeReplayed || st.cps[0] != 2 || st.held {
 		t.Errorf("err %v, 0/0 logged %q, checkpoint %d, lock held %v; want 0/0 committed, checkpoint 2 (tail), lock released",
 			err, st.log["0/0"].Outcome, st.cps[0], st.held)
+	}
+}
+
+// withEvent gives the full-envelope records at offsets offs of partition 0 the event_id ev (copies of one failing event).
+func withEvent(r *fakeReader, ev string, offs ...int) *fakeReader {
+	for _, o := range offs {
+		r.log[0][o].Payload.OriginalValue["event_id"] = ev
+	}
+	return r
+}
+
+// AC2 (B-DLQ2): the threshold. Prior replayed rows of event E decide whether its next copy is parked or published.
+func TestReplayParking(t *testing.T) {
+	cases := []struct {
+		name          string
+		kinds         string
+		prior, max    int
+		unpark        bool
+		wantPark      bool
+		wantErrorType string
+	}{
+		{name: "3 prior rows parks", kinds: "A", prior: 3, max: 3, wantPark: true, wantErrorType: "A"},
+		{name: "2 prior rows publishes", kinds: "A", prior: 2, max: 3},
+		{name: "3 rows before last unpark publishes", kinds: "A", prior: 3, max: 3, unpark: true},
+		{name: "MaxReplays 0 never parks", kinds: "A", prior: 5, max: 0},
+		{name: "latest error_type recorded", kinds: "B", prior: 4, max: 3, wantPark: true, wantErrorType: "B"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, pub, st := withEvent(dlqTopic(map[int32]string{0: tc.kinds}), "E", 0), &fakePublisher{}, newFakeStore()
+			st.prior("E", tc.prior)
+			if tc.unpark {
+				st.seq++
+				st.unparkedAt["E"] = st.seq
+			}
+			res, err := runReplay(t, r, pub, st, ReplayOptions{MaxReplays: tc.max})
+			if err != nil || st.cps[0] != 1 || len(res.Items) != 1 {
+				t.Fatalf("err %v, checkpoint %d, items %+v; want no error, checkpoint 1 (past 0/0), one item", err, st.cps[0], res.Items)
+			}
+			if !tc.wantPark {
+				if pub.calls != 1 || len(st.parked) != 0 || res.Published != 1 || res.Parked != 0 {
+					t.Errorf("%d publishes, parked rows %v, published=%d parked=%d; want 1 publish, no parked row", pub.calls, st.parked, res.Published, res.Parked)
+				}
+				return
+			}
+			p := st.parked["0/0"]
+			if pub.calls != 0 || len(st.parked) != 1 || res.Parked != 1 || res.Published != 0 || res.Items[0].Outcome != OutcomeParked {
+				t.Fatalf("%d publishes, parked rows %v, published=%d parked=%d, item %+v; want 0 publishes, one parked row", pub.calls, st.parked, res.Published, res.Parked, res.Items[0])
+			}
+			if p.EventID != "E" || p.ErrorType != tc.wantErrorType || p.Replays != tc.prior || p.PaperID != "2401.00000" || p.TargetTopic != "papers.downloaded" {
+				t.Errorf("parked row %+v, want event E, error_type %s, replays %d, paper 2401.00000, target papers.downloaded", p, tc.wantErrorType, tc.prior)
+			}
+		})
+	}
+}
+
+// AC3: a parked offset is resolved like a replayed one; filters and --limit keep their OPS-H7 meaning.
+func TestReplayParkCheckpoint(t *testing.T) {
+	t.Run("parked mid-partition does not pin; next run publishes 0 for it", func(t *testing.T) {
+		r, pub, st := withEvent(dlqTopic(map[int32]string{0: "AAAA"}), "E", 1), &fakePublisher{}, newFakeStore()
+		st.prior("E", 3)
+		if res, err := runReplay(t, r, pub, st, ReplayOptions{MaxReplays: 3, Limit: 2}); err != nil || res.Parked != 1 || st.cps[0] != 3 {
+			t.Fatalf("run 1: err %v, parked %d, checkpoint %d; want 1 parked and checkpoint 3 (past 0/0, parked 0/1, 0/2)", err, res.Parked, st.cps[0])
+		}
+		res, err := runReplay(t, r, pub, st, ReplayOptions{MaxReplays: 3})
+		if err != nil || !reflect.DeepEqual(pub.sent, []string{"0/0", "0/2", "0/3"}) || res.Parked != 0 || len(st.parked) != 1 || st.cps[0] != 4 {
+			t.Errorf("run 2: err %v, sent %v, parked %d (rows %d), checkpoint %d; want only 0/3 added, no new park, checkpoint 4", err, pub.sent, res.Parked, len(st.parked), st.cps[0])
+		}
+	})
+	t.Run("filter-skipped before parked still pins", func(t *testing.T) {
+		r, pub, st := withEvent(dlqTopic(map[int32]string{0: "BAA"}), "E", 0, 1), &fakePublisher{}, newFakeStore()
+		st.prior("E", 3)
+		if _, err := runReplay(t, r, pub, st, ReplayOptions{MaxReplays: 3, ErrorType: "A"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := st.cps[0]; ok || len(st.parked) != 1 || st.parked["0/1"].EventID != "E" || !reflect.DeepEqual(pub.sent, []string{"0/2"}) {
+			t.Fatalf("filtered run: checkpoints %v, parked %v, sent %v; want no checkpoint (0/0 B pins it), only 0/1 parked, 0/2 sent", st.cps, st.parked, pub.sent)
+		}
+		res, err := runReplay(t, r, pub, st, ReplayOptions{MaxReplays: 3})
+		if err != nil || res.Parked != 1 || st.parked["0/0"].EventID != "E" || len(pub.sent) != 1 || st.cps[0] != 3 {
+			t.Errorf("unfiltered run: err %v, parked %d %v, sent %v, checkpoint %d; want 0/0 parked now, nothing re-sent, checkpoint 3", err, res.Parked, st.parked, pub.sent, st.cps[0])
+		}
+	})
+	t.Run("limit 1 with parked first publishes 1", func(t *testing.T) {
+		r, pub, st := withEvent(dlqTopic(map[int32]string{0: "AA"}), "E", 0), &fakePublisher{}, newFakeStore()
+		st.prior("E", 3)
+		res, err := runReplay(t, r, pub, st, ReplayOptions{MaxReplays: 3, Limit: 1})
+		if err != nil || res.Published != 1 || res.Parked != 1 || !reflect.DeepEqual(pub.sent, []string{"0/1"}) || st.cps[0] != 2 {
+			t.Errorf("err %v, published %d, parked %d, sent %v, checkpoint %d; want 0/0 parked, 0/1 published, checkpoint 2", err, res.Published, res.Parked, pub.sent, st.cps[0])
+		}
+	})
+}
+
+// AC3 (M6): the parked row and the checkpoint move are one MarkResolved call (one transaction). When it fails, neither is written.
+func TestReplayParkAtomic(t *testing.T) {
+	r, pub, st := withEvent(dlqTopic(map[int32]string{0: "AA"}), "E", 0), &fakePublisher{}, newFakeStore()
+	st.prior("E", 3)
+	st.failMarkAt = "0/0"
+	if _, err := runReplay(t, r, pub, st, ReplayOptions{MaxReplays: 3}); err == nil || !strings.Contains(err.Error(), "mark 0/0 resolved") {
+		t.Fatalf("err = %v, want the MarkResolved error for 0/0", err)
+	}
+	if len(st.parked) != 0 || len(st.cps) != 0 || pub.calls != 0 || st.marks != 1 {
+		t.Fatalf("after a failed park: parked %v, checkpoints %v, %d publishes, %d marks; want nothing written, 1 mark", st.parked, st.cps, pub.calls, st.marks)
+	}
+	st.calls, st.marks = nil, 0
+	if _, err := runReplay(t, r, pub, st, ReplayOptions{MaxReplays: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.calls) != 2 || st.calls[0].Outcome != OutcomeParked || st.calls[0].Next != 1 || st.calls[1].Outcome != OutcomeReplayed {
+		t.Errorf("MarkResolved calls %+v; want exactly one per record, the first carrying the parked row and Next 1", st.calls)
+	}
+}
+
+// AC4: a dry run says "would park" and writes nothing. The tally (M12): with two unresolved copies of one event and
+// N = 1, the first is a would-be publish and the second a would-be park, as the real run then does.
+func TestReplayParkDryRun(t *testing.T) {
+	r, st := withEvent(dlqTopic(map[int32]string{0: "AA"}), "E", 0), newFakeStore()
+	st.prior("E", 3)
+	res, err := runReplay(t, r, nil, st, ReplayOptions{MaxReplays: 3, DryRun: true})
+	if err != nil || res.Parked != 1 || res.Published != 1 || len(res.Items) != 1+1 || res.Items[0].Outcome != OutcomeParked ||
+		st.marks != 0 || len(st.parked) != 0 || len(st.cps) != 0 || st.lockCalls != 0 {
+		t.Fatalf("dry run: err %v, parked %d, published %d, items %+v, %d marks, parked rows %d, checkpoints %v, %d locks; want 0/0 would park, no writes",
+			err, res.Parked, res.Published, res.Items, st.marks, len(st.parked), st.cps, st.lockCalls)
+	}
+	t.Run("tally row", func(t *testing.T) {
+		r, pub, st := withEvent(dlqTopic(map[int32]string{0: "AA"}), "E", 0, 1), &fakePublisher{}, newFakeStore()
+		dry, err := runReplay(t, r, nil, st, ReplayOptions{MaxReplays: 1, DryRun: true})
+		if err != nil || dry.Published != 1 || dry.Parked != 1 || len(dry.Items) != 2 || dry.Items[1].Outcome != OutcomeParked {
+			t.Fatalf("dry run: err %v, published %d, parked %d, items %+v; want 0/0 would replay, 0/1 would park", err, dry.Published, dry.Parked, dry.Items)
+		}
+		real, err := runReplay(t, r, pub, st, ReplayOptions{MaxReplays: 1})
+		if err != nil || !reflect.DeepEqual(dry.Items, real.Items) || pub.calls != 1 {
+			t.Errorf("real run: err %v, %d publishes, items %+v; want the dry run's items %+v", err, pub.calls, real.Items, dry.Items)
+		}
+	})
+}
+
+// M13: a ReplayCount error stops the run before any publish (never read as 0); a negative MaxReplays is refused before the lock.
+func TestReplayParkCountErrorStops(t *testing.T) {
+	r, pub, st := dlqTopic(map[int32]string{0: "AA"}), &fakePublisher{}, newFakeStore()
+	st.countErr = errors.New("conn reset")
+	_, err := runReplay(t, r, pub, st, ReplayOptions{MaxReplays: 3})
+	if err == nil || !strings.Contains(err.Error(), "run 'arxivlens migrate'") || !strings.Contains(err.Error(), "conn reset") || pub.calls != 0 || st.marks != 0 {
+		t.Errorf("err %v, %d publishes, %d marks; want the store error naming migrate, 0 publishes, 0 marks", err, pub.calls, st.marks)
+	}
+	st.countErr = nil
+	if _, err := runReplay(t, r, pub, st, ReplayOptions{MaxReplays: -1}); err == nil || !strings.Contains(err.Error(), "--max-replays -1: must be >= 0") || st.lockCalls != 1 {
+		t.Errorf("MaxReplays -1: err %v, %d lock calls; want refused before the lock (still 1 from the first run)", err, st.lockCalls)
+	}
+}
+
+// Unpark failure paths (B-DLQ2 Q7): an expired copy, and a cancel right after the publish ack still commits the unpark.
+func TestUnparkExpiredAndCancel(t *testing.T) {
+	r, pub, st := withEvent(dlqTopic(map[int32]string{0: "AAA"}), "E", 1, 2), &fakePublisher{}, newFakeStore()
+	st.parked["0/1"], st.parked["0/2"] = Resolution{Partition: 0, Offset: 1, EventID: "E"}, Resolution{Partition: 0, Offset: 2, EventID: "E"}
+	st.at["0/1"], st.at["0/2"] = 1, 2
+	r.low[0], r.log[0] = 3, nil
+	if _, err := NewManager(r, pub, st).Unpark(context.Background(), "t.dlq", "E", false); err == nil ||
+		err.Error() != "dlq: parked copy 0/2 of E expired from t.dlq (retention); re-ingest the paper instead" || pub.calls != 0 || st.held {
+		t.Fatalf("expired: err %v, %d publishes, lock held %v; want the retention error, 0 publishes, lock released", err, pub.calls, st.held)
+	}
+	r = withEvent(dlqTopic(map[int32]string{0: "AAA"}), "E", 1, 2)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pub.acked = cancel
+	res, err := NewManager(r, pub, st).Unpark(ctx, "t.dlq", "E", false)
+	if n, _ := st.ReplayCount(ctx, "t.dlq", "E"); err != nil || res.Offset != 2 || !st.out["0/1"] || !st.out["0/2"] || st.log["0/2"].Outcome != OutcomeReplayed || n != 1 {
+		t.Errorf("cancel after ack: err %v, res %+v, unparked %v, log 0/2 %+v, count %d; want 0/2 published and unparked, count 1 (try 1 of N)", err, res, st.out, st.log["0/2"], n)
 	}
 }

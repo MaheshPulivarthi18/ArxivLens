@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"arxivlens/shared/events"
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -165,23 +166,32 @@ type Publisher interface {
 }
 
 // Store keeps replay state in Postgres (design OPS-H7 Q1, Q4): a per-partition checkpoint (every offset below it is
-// resolved) and one log row per resolved DLQ record. *PGStore in production, a fake in tests.
+// resolved), one log row per resolved DLQ record, and one parked row per parked record (B-DLQ2). *PGStore in production,
+// a fake in tests.
 type Store interface {
 	// TryLock takes the per-DLQ-topic replay lock. When another session holds it: unlock nil, ok false, and holder
 	// describes that session (best effort, may be "").
 	TryLock(ctx context.Context, dlqTopic string) (unlock func(), ok bool, holder string, err error)
 	Checkpoints(ctx context.Context, dlqTopic string) (map[int32]int64, error)
-	// Resolved: the offsets >= from of partition p that have a log row.
+	// Resolved: the offsets >= from of partition p that have a log row or a parked row.
 	Resolved(ctx context.Context, dlqTopic string, p int32, from int64) (map[int64]bool, error)
-	// MarkResolved writes r's log row (none when r.Outcome is "") and, when r.Next > 0, moves the partition's
-	// checkpoint up to r.Next (never down), in one transaction.
+	// MarkResolved writes r's log row (a parked row when r.Outcome is OutcomeParked; none when it is "") and, when
+	// r.Next > 0, moves the partition's checkpoint up to r.Next (never down), in one transaction.
 	MarkResolved(ctx context.Context, r Resolution) error
+	// ReplayCount: eventID's replayed log rows written at or after its last unpark (B-DLQ2 Q2).
+	ReplayCount(ctx context.Context, dlqTopic, eventID string) (int, error)
+	// Parked: the copies of eventID ("" = every event) that are still parked, newest first.
+	Parked(ctx context.Context, dlqTopic, eventID string) ([]ParkedRecord, error)
+	// MarkUnparked unparks every parked copy of r.EventID and writes r's replayed log row, in one transaction; an
+	// error when no copy is left parked.
+	MarkUnparked(ctx context.Context, r Resolution) error
 }
 
 // Resolution outcomes (dlq_replay_log.outcome).
 const (
 	OutcomeReplayed     = "replayed"
 	OutcomeUnreplayable = "unreplayable"
+	OutcomeParked       = "parked" // a dlq_replay_parked row, not a dlq_replay_log one (B-DLQ2 Q3)
 )
 
 // Resolution is one MarkResolved call. Outcome "" moves only the checkpoint (records that were already resolved).
@@ -193,6 +203,21 @@ type Resolution struct {
 	TargetTopic string
 	EventID     string
 	Next        int64 // new checkpoint; 0 = unchanged (a skipped record earlier in the run pins it)
+	PaperID     string
+	ErrorType   string
+	Replays     int // parked only: the replay count that parked it
+}
+
+// ParkedRecord is one dlq_replay_parked row that is still parked.
+type ParkedRecord struct {
+	Partition   int32
+	Offset      int64
+	EventID     string
+	TargetTopic string
+	PaperID     string
+	ErrorType   string
+	Replays     int
+	ParkedAt    time.Time
 }
 
 // ErrLocked: another replay of the same DLQ topic holds the lock. Replay's error wraps it (errors.Is).
@@ -211,10 +236,12 @@ func (e *lockedError) Error() string {
 func (e *lockedError) Is(target error) bool { return target == ErrLocked }
 
 // ReplayOptions: ErrorType filters (case-insensitive); Limit caps published records across partitions (<= 0: no cap).
+// MaxReplays parks an event already replayed that many times since its last unpark (0: never park; B-DLQ2 Q2).
 type ReplayOptions struct {
-	ErrorType string
-	Limit     int
-	DryRun    bool
+	ErrorType  string
+	Limit      int
+	DryRun     bool
+	MaxReplays int
 }
 
 // ReplayItem is one record the run published (or would publish, in a dry run) or resolved as unreplayable.
@@ -225,25 +252,33 @@ type ReplayItem struct {
 	Target    string
 	EventID   string
 	Reason    string // unreplayable only
+	Replays   int    // the count the park decision used (0 when parking is off)
 }
 
-// ReplayResult: Published counts replayed records (would-be, in a dry run). Checkpoints are the ones read at the start.
+// ReplayResult: Published counts replayed records and Parked parked ones (would-be, in a dry run). Checkpoints are the
+// ones read at the start.
 type ReplayResult struct {
 	Published   int
+	Parked      int
 	Items       []ReplayItem
 	Checkpoints map[int32]int64
 	Watermarks  map[int32]Watermark
 	Warnings    []string
+	tally       map[string]int // dry run only: would-be publishes per event_id, added to ReplayCount
 }
 
 // Replay republishes the unresolved records of a DLQ topic, in (partition, offset) order, up to the high watermarks
 // taken at the start (design OPS-H7 Q1-Q7). Per record: Publish, and only after the ack MarkResolved, so the checkpoint
 // never passes an un-acked publish; a crash between the two re-publishes the record with the same event_id. A record
 // the ErrorType filter skips gets no row and pins its partition's checkpoint, so it stays eligible. A real run holds the
-// per-topic lock for its whole length; a dry run takes no lock and writes nothing.
+// per-topic lock for its whole length; a dry run takes no lock and writes nothing. An event replayed MaxReplays times
+// since its last unpark is parked instead of published: resolved, no publish (B-DLQ2).
 func (m *Manager) Replay(ctx context.Context, topic string, opt ReplayOptions) (res ReplayResult, err error) {
 	if m.reader == nil || m.store == nil || (m.pub == nil && !opt.DryRun) {
 		return res, errors.New("dlq: Replay needs a Reader, a Store and (unless --dry-run) a Publisher")
+	}
+	if opt.MaxReplays < 0 {
+		return res, fmt.Errorf("dlq: --max-replays %d: must be >= 0 (0 = never park)", opt.MaxReplays)
 	}
 	if !opt.DryRun {
 		unlock, ok, holder, err := m.store.TryLock(ctx, topic)
@@ -331,7 +366,23 @@ func (m *Manager) replayPartition(ctx context.Context, topic string, p int32, op
 					return true
 				}
 				item.Outcome, item.EventID = OutcomeReplayed, env.EventID
+				if opt.MaxReplays > 0 { // park after the filter, before Publish (B-DLQ2 Q5)
+					n, err := m.store.ReplayCount(ctx, topic, env.EventID)
+					if err != nil {
+						stepErr = fmt.Errorf("dlq: count replays of %s at %d/%d (nothing published): %w", env.EventID, p, r.Offset, storeError(err))
+						return false
+					}
+					if item.Replays = n + res.tally[env.EventID]; item.Replays >= opt.MaxReplays {
+						item.Outcome = OutcomeParked
+					}
+				}
 			}
+		}
+		if item.Outcome == OutcomeReplayed && opt.DryRun {
+			if res.tally == nil {
+				res.tally = map[string]int{}
+			}
+			res.tally[item.EventID]++
 		}
 		if item.Outcome == OutcomeReplayed && !opt.DryRun {
 			if stepErr = m.pub.Publish(ctx, item.Target, env); stepErr != nil {
@@ -339,13 +390,18 @@ func (m *Manager) replayPartition(ctx context.Context, topic string, p int32, op
 				return false
 			}
 		}
-		if stepErr = mark(Resolution{DLQTopic: topic, Partition: p, Offset: r.Offset, Outcome: item.Outcome,
-			TargetTopic: item.Target, EventID: item.EventID}); stepErr != nil {
+		rs := Resolution{DLQTopic: topic, Partition: p, Offset: r.Offset, Outcome: item.Outcome, TargetTopic: item.Target, EventID: item.EventID}
+		if item.Outcome == OutcomeParked {
+			rs.PaperID, rs.ErrorType, rs.Replays = env.PaperID, r.Payload.ErrorType, item.Replays
+		}
+		if stepErr = mark(rs); stepErr != nil {
 			return false
 		}
 		res.Items = append(res.Items, item)
 		if item.Outcome == OutcomeReplayed {
 			res.Published++
+		} else if item.Outcome == OutcomeParked {
+			res.Parked++
 		}
 		done = opt.Limit > 0 && res.Published >= opt.Limit
 		return !done
@@ -363,4 +419,100 @@ func (m *Manager) replayPartition(ctx context.Context, topic string, p int32, op
 // storeError points at `arxivlens migrate` when the replay tables or Postgres itself are not there.
 func storeError(err error) error {
 	return fmt.Errorf("dlq replay needs a migrated PostgreSQL (DATABASE_URL; run 'arxivlens migrate'): %w", err)
+}
+
+// Parked lists the topic's parked events, one entry per event_id: its newest parked copy (B-DLQ2 Q6). Postgres only.
+func (m *Manager) Parked(ctx context.Context, topic string) ([]ParkedRecord, error) {
+	if m.store == nil {
+		return nil, errors.New("dlq: Parked needs a Store")
+	}
+	rows, err := m.store.Parked(ctx, topic, "")
+	if err != nil {
+		return nil, storeError(err)
+	}
+	var out []ParkedRecord
+	seen := map[string]bool{}
+	for _, r := range rows {
+		if !seen[r.EventID] {
+			seen[r.EventID] = true
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+// UnparkResult is the copy Unpark published (or would publish, in a dry run).
+type UnparkResult struct {
+	Partition int32
+	Offset    int64
+	EventID   string
+	Target    string
+}
+
+// Unpark republishes eventID's newest parked copy once and unparks the event, so replay gives it MaxReplays fresh tries,
+// the unpark's own publish counting as the first (B-DLQ2 Q7). It holds the replay lock (none in a dry run), re-reads the
+// copy from Kafka, publishes, and only after the ack writes unparked_at and the copy's replayed log row in one transaction.
+func (m *Manager) Unpark(ctx context.Context, topic, eventID string, dryRun bool) (res UnparkResult, err error) {
+	if m.reader == nil || m.store == nil || (m.pub == nil && !dryRun) {
+		return res, errors.New("dlq: Unpark needs a Reader, a Store and (unless --dry-run) a Publisher")
+	}
+	if !dryRun {
+		unlock, ok, holder, err := m.store.TryLock(ctx, topic)
+		if err != nil {
+			return res, storeError(err)
+		}
+		if !ok {
+			return res, &lockedError{topic, holder}
+		}
+		defer unlock()
+	}
+	rows, err := m.store.Parked(ctx, topic, eventID)
+	if err != nil {
+		return res, storeError(err)
+	}
+	if len(rows) == 0 {
+		return res, fmt.Errorf("no parked record for event_id %s in %s", eventID, topic)
+	}
+	newest := rows[0]
+	res = UnparkResult{Partition: newest.Partition, Offset: newest.Offset, EventID: eventID}
+	wm, err := m.reader.Watermarks(ctx, topic)
+	if errors.Is(err, kerr.UnknownTopicOrPartition) {
+		return res, &missingTopicError{topic, err}
+	} else if err != nil {
+		return res, err
+	}
+	if w, ok := wm[newest.Partition]; !ok || newest.Offset < w.Low || newest.Offset >= w.High {
+		return res, fmt.Errorf("dlq: parked copy %d/%d of %s expired from %s (retention); re-ingest the paper instead",
+			newest.Partition, newest.Offset, eventID, topic)
+	}
+	var rec *Record
+	if err := m.reader.Read(ctx, topic, newest.Partition, newest.Offset, newest.Offset+1, func(r Record) bool { rec = &r; return false }); err != nil {
+		return res, err
+	}
+	if rec == nil || rec.Payload == nil {
+		return res, fmt.Errorf("dlq: parked copy %d/%d of %s is not a readable DLQ payload; nothing published", newest.Partition, newest.Offset, eventID)
+	}
+	if res.Target = rec.Payload.OriginalTopic; res.Target == "" {
+		res.Target = strings.TrimSuffix(topic, ".dlq")
+	}
+	env, reason, ok := replayEnvelope(*rec.Payload, res.Target, source{topic, rec.Partition, rec.Offset, rec.Timestamp})
+	if !ok {
+		return res, fmt.Errorf("dlq: parked copy %d/%d of %s is unreplayable (%s); nothing published", newest.Partition, newest.Offset, eventID, reason)
+	}
+	if env.EventID != eventID { // identity guard: never publish (and unpark) a different event
+		return res, fmt.Errorf("dlq: parked copy %d/%d decodes to event_id %q, not %s; nothing published", newest.Partition, newest.Offset, env.EventID, eventID)
+	}
+	if dryRun {
+		return res, nil
+	}
+	if err := m.pub.Publish(ctx, res.Target, env); err != nil {
+		return res, fmt.Errorf("dlq: publish %d/%d to %s (still parked): %w", newest.Partition, newest.Offset, res.Target, err)
+	}
+	// WithoutCancel: a Ctrl-C right after the ack still records it.
+	if err := m.store.MarkUnparked(context.WithoutCancel(ctx), Resolution{DLQTopic: topic, Partition: newest.Partition,
+		Offset: newest.Offset, Outcome: OutcomeReplayed, TargetTopic: res.Target, EventID: eventID}); err != nil {
+		return res, fmt.Errorf("dlq: unpark %s after publishing %d/%d (still parked; a second unpark publishes it again): %w",
+			eventID, newest.Partition, newest.Offset, storeError(err))
+	}
+	return res, nil
 }

@@ -1,7 +1,7 @@
 //go:build integration
 
-// Replay state on real PostgreSQL (and Kafka for the end-to-end run), B-PIPE. Each test applies migration 000004
-// itself (IF NOT EXISTS) and uses its own DLQ topic name. Run by .github/workflows/db.yml:
+// Replay state on real PostgreSQL (and Kafka for the end-to-end run), B-PIPE and B-DLQ2. Each test applies migrations
+// 000004 and 000006 itself (IF NOT EXISTS) and uses its own DLQ topic name. Run by .github/workflows/db.yml:
 //
 //	DATABASE_URL=postgres://... KAFKA_BROKERS=localhost:9092 go test -tags integration -v ./internal/dlq/
 package dlq
@@ -38,16 +38,21 @@ func pgIT(t *testing.T, topic string) *pgxpool.Pool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sql, err := os.ReadFile(filepath.Join("..", "..", "migrations", "000004_dlq_replay.up.sql"))
-	if err == nil {
-		_, err = pool.Exec(ctx, string(sql))
+	for _, f := range []string{"000004_dlq_replay.up.sql", "000006_dlq_replay_parked.up.sql"} {
+		sql, rerr := os.ReadFile(filepath.Join("..", "..", "migrations", f))
+		if err = rerr; err == nil {
+			_, err = pool.Exec(ctx, string(sql))
+		}
+		if err != nil {
+			break
+		}
 	}
 	if err != nil {
 		pool.Close()
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		for _, tbl := range []string{"dlq_replay_log", "dlq_replay_checkpoints"} {
+		for _, tbl := range []string{"dlq_replay_log", "dlq_replay_checkpoints", "dlq_replay_parked"} {
 			_, _ = pool.Exec(ctx, "DELETE FROM "+tbl+" WHERE dlq_topic = $1", topic)
 		}
 		pool.Close()
@@ -97,6 +102,129 @@ func TestPGStore_Integration(t *testing.T) {
 		if got, err := s.Resolved(ctx, topic, c.p, c.from); err != nil || !reflect.DeepEqual(got, c.want) {
 			t.Errorf("Resolved(p%d, from %d) = %v, %v; want %v", c.p, c.from, got, err, c.want)
 		}
+	}
+}
+
+// B-DLQ2 AC5: Resolved returns parked offsets; a parked MarkResolved moves the checkpoint; Parked is newest first and
+// drops unparked rows.
+func TestParkedStore_Integration(t *testing.T) {
+	topic := fmt.Sprintf("it.dlq.parked.%d", time.Now().UnixNano())
+	s, ctx := NewPGStore(pgIT(t, topic)), context.Background()
+	park := func(p int32, o int64, ev string, next int64) Resolution {
+		return Resolution{DLQTopic: topic, Partition: p, Offset: o, Outcome: OutcomeParked, TargetTopic: "papers.downloaded", EventID: ev,
+			PaperID: "9999.00001", ErrorType: "PdfParseError", Replays: int(o), Next: next}
+	}
+	for _, r := range []Resolution{
+		{DLQTopic: topic, Partition: 0, Offset: 3, Outcome: OutcomeReplayed, EventID: "E1"},
+		park(0, 5, "E1", 6), park(0, 7, "E1", 0), park(1, 2, "E2", 0), park(0, 5, "E1", 0), // the last: same record again, no error
+	} {
+		if err := s.MarkResolved(ctx, r); err != nil {
+			t.Fatalf("MarkResolved(%+v): %v", r, err)
+		}
+	}
+	cps, err := s.Checkpoints(ctx, topic)
+	got0, err0 := s.Resolved(ctx, topic, 0, 0)
+	got1, err1 := s.Resolved(ctx, topic, 1, 0)
+	if err != nil || err0 != nil || err1 != nil || !reflect.DeepEqual(cps, map[int32]int64{0: 6}) ||
+		!reflect.DeepEqual(got0, map[int64]bool{3: true, 5: true, 7: true}) || !reflect.DeepEqual(got1, map[int64]bool{2: true}) {
+		t.Fatalf("Checkpoints %v (%v), Resolved p0 %v (%v), p1 %v (%v); want {0:6}, {3 5 7}, {2}", cps, err, got0, err0, got1, err1)
+	}
+	po := func(rows []ParkedRecord) (out []string) {
+		for _, r := range rows {
+			out = append(out, fmt.Sprintf("%d/%d %s", r.Partition, r.Offset, r.EventID))
+		}
+		return out
+	}
+	all, err := s.Parked(ctx, topic, "")
+	e1, err1 := s.Parked(ctx, topic, "E1")
+	if err != nil || err1 != nil || !reflect.DeepEqual(po(all), []string{"1/2 E2", "0/7 E1", "0/5 E1"}) || !reflect.DeepEqual(po(e1), []string{"0/7 E1", "0/5 E1"}) {
+		t.Fatalf("Parked all %v (%v), E1 %v (%v); want newest first", po(all), err, po(e1), err1)
+	}
+	if r := e1[0]; r.PaperID != "9999.00001" || r.ErrorType != "PdfParseError" || r.Replays != 7 || r.TargetTopic != "papers.downloaded" || r.ParkedAt.IsZero() {
+		t.Errorf("Parked row %+v, want every column read back", r)
+	}
+	if err := s.MarkUnparked(ctx, Resolution{DLQTopic: topic, Partition: 0, Offset: 7, TargetTopic: "papers.downloaded", EventID: "E1"}); err != nil {
+		t.Fatal(err)
+	}
+	all, err = s.Parked(ctx, topic, "")
+	got0, err0 = s.Resolved(ctx, topic, 0, 0)
+	if err != nil || err0 != nil || !reflect.DeepEqual(po(all), []string{"1/2 E2"}) || !reflect.DeepEqual(got0, map[int64]bool{3: true, 5: true, 7: true}) {
+		t.Errorf("after unpark: Parked %v (%v), Resolved p0 %v (%v); want only E2 parked, offsets still resolved", po(all), err, got0, err0)
+	}
+}
+
+// B-DLQ2 AC5 + PM answer 1 (M1b, M2): the count honours unparked_at, and the unpark's own row counts as try 1 of N,
+// so with N = 1 the next copy parks straight away (real Postgres store, fake Kafka).
+func TestReplayCountUnpark_Integration(t *testing.T) {
+	topic := fmt.Sprintf("it.dlq.count.%d", time.Now().UnixNano())
+	s, ctx := NewPGStore(pgIT(t, topic)), context.Background()
+	pgIT(t, topic+".other")
+	rows := []Resolution{
+		{DLQTopic: topic, Partition: 0, Offset: 0, Outcome: OutcomeReplayed, EventID: "E"},
+		{DLQTopic: topic, Partition: 0, Offset: 1, Outcome: OutcomeReplayed, EventID: "E"},
+		{DLQTopic: topic, Partition: 0, Offset: 2, Outcome: OutcomeReplayed, EventID: "E"},
+		{DLQTopic: topic, Partition: 1, Offset: 0, Outcome: OutcomeReplayed, EventID: "F"},            // another event
+		{DLQTopic: topic, Partition: 1, Offset: 1, Outcome: OutcomeUnreplayable},                      // not replayed
+		{DLQTopic: topic + ".other", Partition: 0, Offset: 0, Outcome: OutcomeReplayed, EventID: "E"}, // another DLQ
+		{DLQTopic: topic, Partition: 0, Offset: 3, Outcome: OutcomeParked, TargetTopic: "papers.downloaded", EventID: "E", Replays: 3, Next: 4},
+	}
+	for _, r := range rows {
+		if err := s.MarkResolved(ctx, r); err != nil {
+			t.Fatalf("MarkResolved(%+v): %v", r, err)
+		}
+	}
+	if n, err := s.ReplayCount(ctx, topic, "E"); err != nil || n != 3 {
+		t.Fatalf("ReplayCount before unpark = %d, %v; want 3", n, err)
+	}
+	unpark := Resolution{DLQTopic: topic, Partition: 0, Offset: 3, TargetTopic: "papers.downloaded", EventID: "E"}
+	if err := s.MarkUnparked(ctx, unpark); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.ReplayCount(ctx, topic, "E"); err != nil || n != 1 {
+		t.Fatalf("ReplayCount after unpark = %d, %v; want 1 (the unpark's own row, try 1 of N; rows before unparked_at don't count)", n, err)
+	}
+	if err := s.MarkUnparked(ctx, unpark); err == nil || !strings.Contains(err.Error(), "no parked row left for event_id E") {
+		t.Errorf("second MarkUnparked: %v, want an error (nothing left to unpark)", err)
+	}
+	r, pub := withEvent(dlqTopic(map[int32]string{0: "AAAAA"}), "E", 4), &fakePublisher{}
+	res, err := NewManager(r, pub, s).Replay(ctx, topic, ReplayOptions{MaxReplays: 1})
+	if err != nil || res.Parked != 1 || pub.calls != 0 || len(res.Items) != 1 || res.Items[0].Offset != 4 {
+		t.Errorf("replay with N = 1 after the unpark: err %v, parked %d, %d publishes, items %+v; want 0/4 parked", err, res.Parked, pub.calls, res.Items)
+	}
+}
+
+// B-DLQ2 AC3/AC5 (M6, integration half): when the checkpoint upsert fails, the parked row of the same MarkResolved is
+// rolled back with it. A test trigger refuses checkpoint writes for this test's topics only.
+func TestMarkParkedAtomic_Integration(t *testing.T) {
+	topic := fmt.Sprintf("it.dlq.atomic.%d", time.Now().UnixNano())
+	pool := pgIT(t, topic)
+	s, ctx := NewPGStore(pool), context.Background()
+	if _, err := pool.Exec(ctx, `
+		CREATE OR REPLACE FUNCTION it_dlq_refuse_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN IF NEW.dlq_topic LIKE 'it.dlq.atomic.%' THEN RAISE EXCEPTION 'it: checkpoint write refused'; END IF; RETURN NEW; END $$;
+		DROP TRIGGER IF EXISTS it_dlq_refuse_checkpoint ON dlq_replay_checkpoints;
+		CREATE TRIGGER it_dlq_refuse_checkpoint BEFORE INSERT OR UPDATE ON dlq_replay_checkpoints
+			FOR EACH ROW EXECUTE FUNCTION it_dlq_refuse_checkpoint();`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { // runs before pgIT's cleanup closes the pool
+		_, _ = pool.Exec(ctx, `DROP TRIGGER IF EXISTS it_dlq_refuse_checkpoint ON dlq_replay_checkpoints; DROP FUNCTION IF EXISTS it_dlq_refuse_checkpoint();`)
+	})
+	r := Resolution{DLQTopic: topic, Partition: 0, Offset: 0, Outcome: OutcomeParked, TargetTopic: "papers.downloaded", EventID: "E", Replays: 3, Next: 1}
+	if err := s.MarkResolved(ctx, r); err == nil || !strings.Contains(err.Error(), "checkpoint write refused") {
+		t.Fatalf("MarkResolved with a refused checkpoint: %v, want the trigger's error", err)
+	}
+	parked, err := s.Parked(ctx, topic, "")
+	got, err2 := s.Resolved(ctx, topic, 0, 0)
+	if err != nil || err2 != nil || len(parked) != 0 || len(got) != 0 {
+		t.Fatalf("after the failed transaction: parked %v (%v), resolved %v (%v); want neither row", parked, err, got, err2)
+	}
+	r.Next = 0 // no checkpoint write: the same parked row now commits, so the trigger was the only failure
+	if err := s.MarkResolved(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if parked, err := s.Parked(ctx, topic, ""); err != nil || len(parked) != 1 {
+		t.Errorf("parked %v, %v; want the row", parked, err)
 	}
 }
 
