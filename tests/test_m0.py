@@ -243,6 +243,7 @@ def _patch_load_models(monkeypatch, api, reranker_load_error=None):
         return model
 
     model.to = to
+    model.half = lambda: model  # like a real model; on MPS/CUDA load_models halves it (ADR-0020)
     monkeypatch.setattr(api.AutoTokenizer, "from_pretrained", load_tokenizer)
     monkeypatch.setattr(api.AutoModelForSequenceClassification, "from_pretrained", lambda *a, **k: model)
     return model
@@ -324,10 +325,25 @@ def test_rerank_load_models_returns_early_when_cross_encoder_fails(monkeypatch, 
     with caplog.at_level("INFO", logger="embedder-api"):
         api.load_models()
 
-    assert api.embedder is not None  # the bi-encoder fallback stays available
+    assert api.embedder is not None  # embeddings still work; /internal/rerank answers 503 (ADR-0011)
     assert api.reranker_model is None and api.reranker_tokenizer is None
     assert calls == []  # no warm-up without a cross-encoder
-    assert any("Failed to load cross-encoder (no reranker)" in r.getMessage() for r in caplog.records)
+    assert any("Failed to load cross-encoder (no reranker); /internal/rerank will answer 503" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_rerank_load_models_partial_failure_leaves_no_cross_encoder(monkeypatch):
+    """A cross-encoder that fails after the tokenizer loaded (here: moving it to the device) is not half-loaded."""
+    from services.embedder import api
+
+    model = _patch_load_models(monkeypatch, api)
+
+    def lost(device):
+        raise RuntimeError("device lost")
+
+    model.to = lost
+    api.load_models()
+    assert api.embedder is not None and api.reranker_model is None and api.reranker_tokenizer is None
 
 
 _RERANK_PARITY_SENTENCES = [
